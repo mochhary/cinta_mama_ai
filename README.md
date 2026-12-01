@@ -85,7 +85,7 @@ Berikut adalah perintah-perintah praktis yang dapat digunakan:
 
 ## Struktur Folder Utama
 
-* `app/`: Kode sumber backend FastAPI (`main.py`, `embeddings.py`, `vectordb.py`, `tokens.py`, `ingest.py`).
+* `app/`: Kode sumber backend FastAPI (`main.py`, `embeddings.py`, `vector_store.py`, `tokens.py`, `ingest.py`).
 * `app/templates/`: File antarmuka Web UI modern (`index.html`).
 * `knowledge-base/`: Sumber berkas SOP 15 bahasa pemrograman, PDF dokumentasi resmi, serta data dokumen embedding (`embedded_documents.json` dan `ingested_documents.json`).
 * `data/`: Berkas dokumentasi CSV dan PDF hasil scraping.
