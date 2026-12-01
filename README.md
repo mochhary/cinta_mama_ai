@@ -1,31 +1,80 @@
-# CintaMamaAI - Popular Programming Languages Docs & Syntax RAG
+# CintaMamaAI - Asisten Dokumentasi & Setup Pemrograman Berbasis RAG
 
-Sistem asisten tanya-jawab pemrograman berbasis Retrieval-Augmented Generation (RAG) bertenaga Ollama (Llama 3.2 3B & Nomic Embed Text), OpenSearch k-NN Vector DB, dan FastAPI.
+Sistem tanya-jawab pemrograman berbasis Retrieval-Augmented Generation (RAG) yang berjalan lokal dengan Docker: FastAPI, Ollama (`llama3.2:3b` untuk chat dan `nomic-embed-text` untuk embedding 768 dimensi), serta OpenSearch sebagai vector database (k-NN HNSW, cosine similarity).
+
+## Fitur Utama
+
+- **Chatbot RAG** di `http://localhost:8000`: menjawab pertanyaan berdasarkan SOP setup environment 15 bahasa pemrograman dan dokumentasi resminya.
+- **Chunking**: setiap dokumen dipecah per 500 karakter dengan overlap 50 karakter, lalu tiap chunk di-embed dan disimpan sebagai satu entri di OpenSearch.
+- **Halaman Knowledge Base** di `http://localhost:8000/upload`: upload dokumen baru (`.md`, `.txt`, `.pdf`) lewat browser. Berkas langsung dipecah menjadi chunk, di-embed, disimpan, dan bisa langsung ditanyakan di chat tanpa restart.
+
+## Alur Sistem
+
+```
+Upload (/upload) atau make index
+        |
+        v
+extract_text() -> chunk_text() 500/50 -> embed_batch() (Ollama nomic-embed-text) -> OpenSearch (cinta-mama-chunks)
+                                                                                         |
+Pertanyaan di chat -> embed_text() -> k-NN search top 6 chunk ---------------------------+
+        |
+        v
+llama3.2:3b menjawab dengan konteks chunk yang ditemukan
+```
 
 ---
 
-## Panduan Cepat (Quickstart)
+## Prasyarat
 
-Cukup jalankan satu perintah berikut setelah melakukan clone atau pull repository ini:
+| Kebutuhan | Keterangan |
+| :--- | :--- |
+| Docker Desktop | Sudah terpasang dan berjalan |
+| **RAM Docker minimal 6 GB** | Atur di Docker Desktop > Settings > Resources > Memory, lalu klik **Apply & restart**. Dengan 4 GB, jawaban chatbot sangat lambat atau timeout. |
+| Ruang disk sekitar 10 GB | Untuk image Docker, model Ollama (sekitar 2,3 GB), dan data OpenSearch |
+| Terminal bash | macOS atau Linux. Di Windows gunakan Git Bash atau WSL. |
+
+---
+
+## Quickstart (Pertama Kali)
 
 ```bash
-./setup.sh
+git clone https://github.com/mochhary/cinta_mama_ai.git
+cd cinta_mama_ai
+./setup.sh        # atau: make setup
 ```
 
-Atau menggunakan `make`:
+`setup.sh` akan:
+1. Memeriksa Docker aktif dan memperingatkan jika RAM Docker kurang dari 6 GB.
+2. Membangun dan menyalakan container `api`, `ollama`, `opensearch`, `opensearch-dashboards`.
+3. Menunggu semua service siap.
+4. Mengunduh model `nomic-embed-text` dan `llama3.2:3b` jika belum ada.
+5. Jika indeks `cinta-mama-chunks` masih kosong, menjalankan ingest semua dokumen di `knowledge-base/`.
+
+**Catatan waktu ingest:** ingest pertama memproses 30 berkas (15 SOP dan 15 PDF dokumentasi, sekitar 7.000 chunk) dan memakan waktu **sekitar 1 jam** karena embedding berjalan di CPU. Kemajuan ditampilkan per berkas. Jika ingin langsung mencoba tanpa menunggu:
 
 ```bash
-make setup
+SKIP_INDEX=1 ./setup.sh
 ```
 
-Script `setup.sh` secara semi-otomatis akan melakukan:
-1. Memeriksa ketersediaan dan status Docker daemon.
-2. Membangun (*build*) dan menyalakan seluruh service container (`api`, `ollama`, `opensearch`, `opensearch-dashboards`).
-3. Menunggu service siap (*healthcheck polling*).
-4. Mengunduh model Ollama yang dibutuhkan (`nomic-embed-text` dan `llama3.2:3b`) jika belum tersedia.
-5. Memeriksa status Vector DB dan melakukan indexing otomatis dokumen basis pengetahuan SOP dan dokumentasi resmi ke OpenSearch jika index masih kosong.
+lalu isi dokumen sedikit demi sedikit lewat `http://localhost:8000/upload`, atau jalankan `make index` saat sempat.
 
-Setelah script selesai, seluruh sistem langsung siap digunakan tanpa konfigurasi manual tambahan.
+---
+
+## Sudah Pernah Setup? (Update Setelah `git pull`)
+
+```bash
+git pull
+docker compose up -d --build
+make docs          # cek isi indeks chunk
+```
+
+- Model Ollama dan data OpenSearch tersimpan di Docker volume, jadi tidak perlu diunduh ulang.
+- Chatbot sekarang membaca indeks **`cinta-mama-chunks`**. Jika `make docs` menunjukkan 0 dokumen, jalankan `make index` atau upload dokumen lewat `/upload`.
+- Indeks lama `cinta-mama-docs` (satu dokumen satu vektor) dan `knowledge_base` tidak dipakai lagi. Boleh dihapus lewat Dev Tools OpenSearch Dashboards:
+  ```
+  DELETE cinta-mama-docs
+  DELETE knowledge_base
+  ```
 
 ---
 
@@ -33,62 +82,129 @@ Setelah script selesai, seluruh sistem langsung siap digunakan tanpa konfigurasi
 
 | Layanan | URL | Keterangan |
 | :--- | :--- | :--- |
-| **Web UI & Chatbot** | [http://localhost:8000](http://localhost:8000) | Antarmuka chat interaktif modern |
-| **API Healthcheck** | [http://localhost:8000/health](http://localhost:8000/health) | Endpoint status layanan API |
-| **OpenSearch Vector DB** | [http://localhost:9200](http://localhost:9200) | REST API Vector Database (port 9200) |
-| **OpenSearch Dashboards** | [http://localhost:5601](http://localhost:5601) | Visual UI & Dev Tools (port 5601) |
-| **Ollama API** | [http://localhost:11434](http://localhost:11434) | Endpoint LLM & Embedding Engine |
+| **Web UI & Chatbot** | [http://localhost:8000](http://localhost:8000) | Antarmuka chat |
+| **Knowledge Base** | [http://localhost:8000/upload](http://localhost:8000/upload) | Upload dokumen dan daftar dokumen |
+| **Dokumentasi API** | [http://localhost:8000/docs](http://localhost:8000/docs) | Swagger UI, bisa mencoba endpoint langsung |
+| **API Healthcheck** | [http://localhost:8000/health](http://localhost:8000/health) | Status layanan API |
+| **OpenSearch** | [http://localhost:9200](http://localhost:9200) | REST API vector database |
+| **OpenSearch Dashboards** | [http://localhost:5601](http://localhost:5601) | UI dan Dev Tools |
+| **Ollama** | [http://localhost:11434](http://localhost:11434) | LLM dan embedding |
+
+---
+
+## Cara Pakai
+
+### Bertanya di chat
+Buka `http://localhost:8000` dan ketik pertanyaan. Pertanyaan pertama paling lama karena model `llama3.2:3b` sedang dimuat ke memori.
+
+### Menambah dokumen
+1. Klik **Knowledge Base** di sidebar, atau buka `http://localhost:8000/upload`.
+2. Pilih atau tarik berkas `.md`, `.txt`, atau `.pdf` (maksimal 20 MB), lalu klik **Upload**.
+3. Tunggu pesan *"... berhasil diunggah dan di-index (N chunk)"*. Berkas besar butuh beberapa menit (sekitar 2 chunk per detik).
+4. Berkas tersimpan di `knowledge-base/uploads/` dan langsung bisa ditanyakan di chat.
+
+Upload ulang berkas dengan nama yang sama akan menimpa chunk lamanya, bukan menduplikasi.
+
+### Memeriksa data di OpenSearch
+Buka `http://localhost:5601/app/dev_tools#/console`, lalu jalankan:
+```
+GET cinta-mama-chunks/_count
+
+GET cinta-mama-chunks/_mapping
+
+GET cinta-mama-chunks/_search
+{
+  "size": 3,
+  "_source": { "excludes": ["embedding"] },
+  "query": { "term": { "metadata.source.keyword": "c_docs.pdf" } }
+}
+```
+
+---
+
+## Endpoint API
+
+| Method | Endpoint | Fungsi |
+| :--- | :--- | :--- |
+| GET | `/` | Halaman chat |
+| GET | `/upload` | Halaman Knowledge Base |
+| POST | `/upload` | Upload satu berkas (`multipart/form-data`, field `file`), lalu ingest berkas itu saja |
+| GET | `/documents` | Daftar dokumen di indeks chunk beserta jumlah chunk (JSON) |
+| POST | `/chat/stream` | Chat multi-turn dengan RAG, streaming |
+| POST | `/generate`, `/generate/stream` | Generate satu prompt dengan RAG |
+| GET | `/health` | Status layanan dan model aktif |
+
+---
+
+## Konfigurasi
+
+Semua nilai diatur lewat environment variable service `api` di `docker-compose.yml`. Setelah mengubahnya, jalankan `docker compose up -d api`.
+
+| Variabel | Default | Fungsi |
+| :--- | :--- | :--- |
+| `OPENSEARCH_INDEX` | `cinta-mama-chunks` | Indeks yang dipakai chatbot dan upload |
+| `RAG_TOP_K` | `6` | Jumlah chunk yang diambil sebagai konteks jawaban |
+| `CHUNK_SIZE` | `500` | Ukuran chunk (karakter) |
+| `CHUNK_OVERLAP` | `50` | Overlap antar chunk (karakter) |
+| `MAX_UPLOAD_MB` | `20` | Batas ukuran berkas upload |
+| `INGEST_EXCLUDE` | `javascript_mdn_docs.pdf` | Berkas yang dilewati saat `make index` (dipisah koma). PDF MDN 1.888 halaman dilewati karena proses embedding-nya sangat lama. |
 
 ---
 
 ## Perintah Operasional
 
-Berikut adalah perintah-perintah praktis yang dapat digunakan:
-
-* **Menjalankan Layanan**:
-  ```bash
-  docker compose up -d
-  # atau
-  make up
-  ```
-
-* **Mematikan Layanan**:
-  ```bash
-  docker compose down
-  # atau
-  make down
-  ```
-
-* **Melihat Log Seluruh Container**:
-  ```bash
-  docker compose logs -f
-  # atau
-  make logs
-  ```
-
-* **Memeriksa Status Layanan & Jumlah Dokumen Vektor**:
-  ```bash
-  make status
-  ```
-
-* **Menjalankan Indexing Vektor Manual**:
-  ```bash
-  make index
-  ```
-
-* **Menguji Pencarian Semantik Vektor**:
-  ```bash
-  make test
-  ```
+| Perintah | Fungsi |
+| :--- | :--- |
+| `make help` | Daftar semua perintah |
+| `make setup` | Setup lengkap (sama dengan `./setup.sh`) |
+| `make up` / `make down` | Nyalakan / matikan semua container |
+| `make restart-api` | Restart container `api` |
+| `make logs` | Pantau log semua container |
+| `make status` | Status container, OpenSearch, jumlah chunk, dan model |
+| `make docs` | Daftar dokumen di indeks dan jumlah chunk-nya |
+| `make index` | Ingest ulang semua berkas di `knowledge-base/` (sekitar 1 jam, aman diulang tanpa duplikasi) |
+| `make test` | Uji pencarian semantik "instalasi compiler c" |
 
 ---
 
 ## Struktur Folder Utama
 
-* `app/`: Kode sumber backend FastAPI (`main.py`, `embeddings.py`, `vector_store.py`, `tokens.py`, `ingest.py`).
-* `app/templates/`: File antarmuka Web UI modern (`index.html`).
-* `knowledge-base/`: Sumber berkas SOP 15 bahasa pemrograman, PDF dokumentasi resmi, serta data dokumen embedding (`embedded_documents.json` dan `ingested_documents.json`).
-* `data/`: Berkas dokumentasi CSV dan PDF hasil scraping.
-* `scripts/`: Skrip otomasi scraping dan konversi dokumen.
-* `setup.sh`: Skrip instalasi dan inisialisasi lingkungan otomatis.
+```
+app/
+├── main.py            Endpoint FastAPI (chat, upload, documents, health)
+├── ingest.py          extract_text(), chunk_text(), ingest_document(), ingest_documents()
+├── embeddings.py      embed_text() dan embed_batch() ke Ollama /api/embed
+├── vector_store.py    Kelas VectorStore (ensure_index, index_document, bulk_index, search, ...)
+├── system_prompt.py   System prompt dan batasan domain chatbot
+├── templates/
+│   ├── index.html     Halaman chat
+│   └── upload.html    Halaman Knowledge Base
+└── static/
+    ├── style.css      Semua gaya untuk semua halaman (tema bersama + per halaman)
+    └── script.js      Semua script untuk semua halaman (dijalankan sesuai data-page)
+knowledge-base/
+├── programming/       15 SOP setup environment (.md)
+├── docs/              16 PDF dokumentasi resmi
+└── uploads/           Berkas hasil upload lewat web (tidak ikut ke Git)
+data/                  Hasil scraping dokumentasi (CSV dan PDF)
+scripts/               Skrip scraping dan konversi dokumen
+setup.sh               Setup otomatis
+Makefile               Perintah operasional
+```
 
+Saat membuat halaman baru, gunakan `/static/style.css` dan `/static/script.js` yang sama, beri `<body data-page="nama-halaman">`, lalu tambahkan bagian khususnya di kedua berkas tersebut.
+
+---
+
+## Troubleshooting
+
+| Gejala | Penyebab dan solusi |
+| :--- | :--- |
+| Chat lama sekali atau muncul "Ollama terlalu lama merespons (timeout)" | RAM Docker kurang. Naikkan ke minimal 6 GB, klik **Apply & restart**, lalu `docker compose up -d`. Pertanyaan pertama memang paling lama. |
+| Perubahan kode tidak terlihat setelah Docker di-restart | Auto-reload tidak menangkap perubahan berkas. Jalankan `make restart-api`. |
+| Container tidak menyala setelah Docker Desktop di-restart | Jalankan `docker compose up -d`. |
+| Chat menjawab tanpa memakai dokumen | Indeks chunk kosong. Cek `make docs`, lalu `make index` atau upload lewat `/upload`. |
+| Upload ditolak "Berkas bukan PDF yang valid" | Berkas berekstensi `.pdf` tetapi isinya bukan PDF. |
+| Upload: "Tidak ada teks yang bisa dibaca" | PDF hasil scan (gambar) tanpa teks. Gunakan PDF yang teksnya bisa diseleksi. |
+| Error `model not found` | `docker compose exec ollama ollama pull nomic-embed-text` dan `docker compose exec ollama ollama pull llama3.2:3b` |
+| OpenSearch mati (exit 137) | RAM Docker kurang. Naikkan alokasi RAM Docker. |

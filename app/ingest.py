@@ -128,10 +128,19 @@ def ingest_documents(
 ) -> int:
     """Meng-ingest semua berkas di knowledge-base per chunk. Mengembalikan total chunk."""
     total_chunks = 0
-    for file_path in find_ingest_files(knowledge_base_path):
+    files = find_ingest_files(knowledge_base_path)
+    for n, file_path in enumerate(files, start=1):
         if not os.path.isfile(file_path):  # berkas terhapus saat proses berjalan
             continue
-        total_chunks += ingest_document(file_path, vector_store, index_name, ollama_base_url)
+        start = time.time()
+        count = ingest_document(file_path, vector_store, index_name, ollama_base_url)
+        total_chunks += count
+        # Tampilkan kemajuan supaya proses panjang tidak terlihat macet
+        print(
+            f"[{n}/{len(files)}] {os.path.basename(file_path)}: {count} chunk "
+            f"({time.time() - start:.0f} detik, total {total_chunks})",
+            flush=True,
+        )
     return total_chunks
 
 
