@@ -187,14 +187,43 @@ async def health_check():
     }
 
 
+KB_FOLDER_LABELS = {
+    "uploads": "Hasil Upload",
+    "programming": "SOP Setup Environment",
+    "docs": "Dokumentasi Resmi (PDF)",
+}
+
+
+def group_documents(documents: list[str]) -> list[dict]:
+    """Kelompokkan dokumen per subfolder agar daftar di halaman Knowledge Base mudah dibaca."""
+    groups: dict[str, list[dict]] = {}
+    for doc in documents:
+        folder = doc.split(os.sep, 1)[0] if os.sep in doc else ""
+        ext = doc.rsplit(".", 1)[-1].lower()
+        groups.setdefault(folder, []).append({"path": doc, "name": os.path.basename(doc), "ext": ext})
+    order = list(KB_FOLDER_LABELS) + sorted(k for k in groups if k not in KB_FOLDER_LABELS)
+    return [
+        {"label": KB_FOLDER_LABELS.get(k, k or "Lainnya"), "files": groups[k]}
+        for k in order if k in groups
+    ]
+
+
 def render_upload_page(request: Request, message: Optional[str] = None, is_error: bool = False, status_code: int = 200):
+    documents = list_knowledge_base_documents()
+    try:
+        total_chunks: Optional[int] = sum(s["chunks"] for s in vector_store.list_sources(OPENSEARCH_INDEX))
+    except Exception:
+        total_chunks = None
     return templates.TemplateResponse(
         request,
         "upload.html",
         {
             "message": message,
             "is_error": is_error,
-            "documents": list_knowledge_base_documents(),
+            "documents": documents,
+            "document_groups": group_documents(documents),
+            "total_chunks": total_chunks,
+            "index_name": OPENSEARCH_INDEX,
             "max_upload_mb": MAX_UPLOAD_MB,
         },
         status_code=status_code,

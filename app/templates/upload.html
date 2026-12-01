@@ -1,36 +1,154 @@
 <!DOCTYPE html>
-<html lang="id">
+<html lang="id" data-theme="dark">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>CintaMamaAI — Knowledge Base</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+    <title>Knowledge Base — CintaMama AI</title>
+    <!-- Google Sans Font -->
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Google+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="/static/style.css">
 </head>
-<body>
-    <div class="container">
-        <h1>Knowledge Base</h1>
-        <nav><a href="/">Chat</a> | <a href="/upload">Knowledge Base</a></nav>
+<body data-page="upload">
 
-        {% if message %}
-        <p class="{{ 'error' if is_error else 'success' }}">{{ message }}</p>
-        {% endif %}
+    <!-- Mobile sidebar overlay -->
+    <div class="sidebar-overlay" id="sidebarOverlay"></div>
 
-        <form action="/upload" method="post" enctype="multipart/form-data">
-            <input type="file" name="file" accept=".md,.txt,.pdf" required>
-            <button type="submit">Upload</button>
-        </form>
-        <p class="hint">Format yang didukung: .md, .txt, .pdf (maksimal {{ max_upload_mb }} MB). Berkas besar butuh beberapa menit untuk diproses.</p>
+    <!-- ================= SIDEBAR ================= -->
+    <aside class="sidebar" id="sidebar">
+        <div class="sidebar-header">
+            <a class="btn-new-chat sidebar-nav-link" href="/">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path>
+                </svg>
+                <span>Chat</span>
+            </a>
+            <nav class="sidebar-nav">
+                <a class="btn-new-chat btn-kb-link active" href="/upload" aria-current="page">
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                        <polyline points="17 8 12 3 7 8"></polyline>
+                        <line x1="12" y1="3" x2="12" y2="15"></line>
+                    </svg>
+                    <span>Knowledge Base</span>
+                </a>
+            </nav>
+        </div>
 
-        <h2>Dokumen di Knowledge Base</h2>
-        {% if documents %}
-        <ul class="doc-list">
-            {% for doc in documents %}
-            <li>{{ doc }}</li>
-            {% endfor %}
-        </ul>
-        {% else %}
-        <p class="hint">Belum ada dokumen di knowledge base.</p>
-        {% endif %}
+        <div class="sidebar-history-title">Ringkasan</div>
+        <div class="kb-sidebar-stats">
+            <div class="kb-stat-row"><span>Dokumen</span><strong>{{ documents|length }}</strong></div>
+            <div class="kb-stat-row"><span>Total chunk</span><strong>{{ total_chunks if total_chunks is not none else '-' }}</strong></div>
+            <div class="kb-stat-row"><span>Indeks</span><strong>{{ index_name }}</strong></div>
+        </div>
+    </aside>
+
+    <!-- ================= MAIN WRAPPER ================= -->
+    <div class="main-wrapper">
+
+        <!-- ================= TOP HEADER ================= -->
+        <header class="top-header">
+            <div class="header-left">
+                <button class="header-action-btn" id="btnToggleSidebar" title="Buka/Tutup Sidebar" type="button">
+                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect>
+                        <line x1="9" y1="3" x2="9" y2="21"></line>
+                    </svg>
+                </button>
+                <a class="brand-container" href="/">
+                    <svg class="cm-logo-svg" width="34" height="34" viewBox="0 0 44 44" fill="none" xmlns="http://www.w3.org/2000/svg">
+                        <rect width="44" height="44" rx="10" fill="#103529"/>
+                        <path d="M15 14C11.5 17 9.5 21 9.5 25.5C9.5 32.5 15 36 22 36C26.5 36 30.5 33.5 33 29.5" stroke="#FFFFFF" stroke-width="3.2" stroke-linecap="round"/>
+                        <path d="M18 27V17L23 23.5L28 17V27" stroke="#22C063" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
+                        <circle cx="34" cy="13" r="3.2" fill="#22C063"/>
+                    </svg>
+                    <span class="brand-title">CintaMama AI</span>
+                </a>
+            </div>
+            <div class="header-right">
+                <button class="header-action-btn" id="btnThemeToggle" title="Ganti Mode Terang / Gelap" type="button">
+                    <span id="themeIconContainer"></span>
+                </button>
+            </div>
+        </header>
+
+        <!-- ================= KONTEN KNOWLEDGE BASE ================= -->
+        <main class="page-scroll-area">
+            <div class="page-content">
+
+                <div>
+                    <h1 class="page-title">Knowledge Base</h1>
+                    <p class="page-subtitle">Upload dokumen SOP atau dokumentasi baru. Berkas langsung dipecah menjadi chunk, di-embed, dan disimpan ke OpenSearch sehingga bisa langsung ditanyakan di chat.</p>
+                </div>
+
+                {% if message %}
+                <div class="kb-alert {{ 'kb-alert-error' if is_error else 'kb-alert-success' }}" role="status">
+                    {% if is_error %}
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle><line x1="12" y1="8" x2="12" y2="12"></line><line x1="12" y1="16" x2="12.01" y2="16"></line></svg>
+                    {% else %}
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"></path><polyline points="22 4 12 14.01 9 11.01"></polyline></svg>
+                    {% endif %}
+                    <span>{{ message }}</span>
+                </div>
+                {% endif %}
+
+                <!-- Form upload: form HTML biasa, tetap berfungsi tanpa JavaScript -->
+                <section class="kb-card">
+                    <h2 class="kb-card-title">Upload Dokumen</h2>
+                    <form class="kb-upload-form" id="uploadForm" action="/upload" method="post" enctype="multipart/form-data">
+                        <label class="kb-dropzone" id="dropzone">
+                            <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                                <polyline points="17 8 12 3 7 8"></polyline>
+                                <line x1="12" y1="3" x2="12" y2="15"></line>
+                            </svg>
+                            <span class="kb-dropzone-title" id="dropzoneTitle">Pilih berkas atau tarik ke sini</span>
+                            <span class="kb-dropzone-hint">Format .md, .txt, .pdf (maksimal {{ max_upload_mb }} MB)</span>
+                            <input class="kb-file-input" type="file" name="file" id="fileInput" accept=".md,.txt,.pdf" required>
+                        </label>
+                        <div class="kb-form-footer">
+                            <span class="kb-form-hint">Berkas besar butuh beberapa menit untuk diproses. Jangan tutup halaman sampai muncul pesan hasil.</span>
+                            <button class="btn-primary" id="btnUpload" type="submit">
+                                <span class="kb-spinner"></span>
+                                <span id="btnUploadLabel">Upload</span>
+                            </button>
+                        </div>
+                    </form>
+                </section>
+
+                <!-- Daftar dokumen -->
+                <section class="kb-card">
+                    <h2 class="kb-card-title">
+                        <span>Dokumen di Knowledge Base</span>
+                        <span class="kb-badge-count">{{ documents|length }} dokumen</span>
+                    </h2>
+                    {% if document_groups %}
+                        {% for group in document_groups %}
+                        <div class="kb-group">
+                            <div class="kb-group-title">{{ group.label }} ({{ group.files|length }})</div>
+                            <ul class="kb-doc-list">
+                                {% for doc in group.files %}
+                                <li class="kb-doc-item" title="{{ doc.path }}">
+                                    <span class="kb-file-badge {{ doc.ext }}">{{ doc.ext|upper }}</span>
+                                    <span>{{ doc.name }}</span>
+                                </li>
+                                {% endfor %}
+                            </ul>
+                        </div>
+                        {% endfor %}
+                    {% else %}
+                    <p class="kb-empty">Belum ada dokumen di knowledge base.</p>
+                    {% endif %}
+                </section>
+
+            </div>
+        </main>
     </div>
+
+    <!-- Toast Notification -->
+    <div class="cm-toast" id="cmToast"></div>
+
+    <script src="/static/script.js"></script>
 </body>
 </html>
