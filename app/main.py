@@ -3,8 +3,10 @@ import os
 import re
 from pathlib import Path
 from typing import Optional
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.responses import HTMLResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from fastapi.templating import Jinja2Templates
 import httpx
 from pydantic import BaseModel
 
@@ -23,11 +25,13 @@ app = FastAPI(
 )
 
 from app.embeddings import embed_text
-from app.ingest import ingest_document
+from app.ingest import find_ingest_files, ingest_document
 from app.vector_store import VectorStore
 
 BASE_DIR = Path(__file__).resolve().parent
 TEMPLATE_PATH = BASE_DIR / "templates" / "index.html"
+templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
+app.mount("/static", StaticFiles(directory=str(BASE_DIR / "static")), name="static")
 
 OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://ollama:11434")
 DEFAULT_MODEL = os.getenv("OLLAMA_MODEL", "llama3.2:3b")
@@ -42,6 +46,13 @@ KNOWLEDGE_BASE_PATH = os.environ.get("KNOWLEDGE_BASE_PATH", "/app/knowledge-base
 UPLOAD_DIR = Path(KNOWLEDGE_BASE_PATH) / "uploads"
 UPLOAD_EXTENSIONS = (".pdf", ".md", ".txt")
 MAX_UPLOAD_MB = int(os.getenv("MAX_UPLOAD_MB", "20"))
+
+
+def list_knowledge_base_documents() -> list[str]:
+    """Daftar dokumen di knowledge-base (termasuk subfolder), sama dengan yang di-ingest."""
+    if not os.path.isdir(KNOWLEDGE_BASE_PATH):
+        return []
+    return [os.path.relpath(p, KNOWLEDGE_BASE_PATH) for p in find_ingest_files(KNOWLEDGE_BASE_PATH)]
 
 
 def retrieve_rag_context(query: str, top_k: int = RAG_TOP_K) -> tuple[str, list[dict]]:
@@ -176,50 +187,68 @@ async def health_check():
     }
 
 
-@app.post("/documents/upload")
-def upload_document(file: UploadFile = File(...)):
-    """Upload satu berkas (.pdf/.md/.txt), pecah jadi chunk, embed, lalu simpan ke OpenSearch.
+def render_upload_page(request: Request, message: Optional[str] = None, is_error: bool = False, status_code: int = 200):
+    return templates.TemplateResponse(
+        request,
+        "upload.html",
+        {
+            "message": message,
+            "is_error": is_error,
+            "documents": list_knowledge_base_documents(),
+            "max_upload_mb": MAX_UPLOAD_MB,
+        },
+        status_code=status_code,
+    )
 
-    Didefinisikan sebagai fungsi biasa (bukan async) supaya proses embedding yang lama
-    berjalan di thread terpisah dan tidak memblokir endpoint lain.
+
+@app.get("/upload", response_class=HTMLResponse)
+def upload_page(request: Request):
+    """Halaman Knowledge Base: form upload dan daftar dokumen yang sudah ada."""
+    return render_upload_page(request)
+
+
+@app.post("/upload", response_class=HTMLResponse)
+def upload_document(request: Request, file: UploadFile = File(...)):
+    """Simpan satu berkas lalu langsung ingest berkas itu saja (chunk, embed, simpan).
+
+    Memanggil ingest_document() (tunggal), bukan ingest_documents(), supaya dokumen lain
+    tidak ikut diproses ulang. Didefinisikan sebagai fungsi biasa (bukan async) supaya
+    proses embedding yang lama berjalan di thread terpisah dan tidak memblokir chat.
     """
     original_name = os.path.basename(file.filename or "")
     safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", original_name)
     if not safe_name or not safe_name.lower().endswith(UPLOAD_EXTENSIONS):
-        raise HTTPException(status_code=400, detail="Format berkas harus .pdf, .md, atau .txt")
+        return render_upload_page(request, "Format berkas harus .pdf, .md, atau .txt.", True, 400)
 
     data = file.file.read()
     if not data:
-        raise HTTPException(status_code=400, detail="Berkas kosong")
+        return render_upload_page(request, "Berkas kosong.", True, 400)
     if len(data) > MAX_UPLOAD_MB * 1024 * 1024:
-        raise HTTPException(status_code=413, detail=f"Ukuran berkas melebihi {MAX_UPLOAD_MB} MB")
+        return render_upload_page(request, f"Ukuran berkas melebihi {MAX_UPLOAD_MB} MB.", True, 413)
     if safe_name.lower().endswith(".pdf") and not data.startswith(b"%PDF"):
-        raise HTTPException(status_code=400, detail="Berkas bukan PDF yang valid")
+        return render_upload_page(request, "Berkas bukan PDF yang valid.", True, 400)
 
     UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
-    saved_path = UPLOAD_DIR / safe_name
-    saved_path.write_bytes(data)
+    dest_path = UPLOAD_DIR / safe_name
+    dest_path.write_bytes(data)
 
     try:
-        chunk_count = ingest_document(str(saved_path), vector_store, OPENSEARCH_INDEX, OLLAMA_BASE_URL)
-    except Exception as e:
-        saved_path.unlink(missing_ok=True)
-        raise HTTPException(status_code=500, detail=f"Gagal memproses berkas: {e}")
+        count = ingest_document(str(dest_path), vector_store, OPENSEARCH_INDEX, OLLAMA_BASE_URL)
+    except (httpx.HTTPError, RuntimeError):
+        message = (
+            f"Dokumen '{safe_name}' berhasil disimpan, tapi belum sempat di-index "
+            "(OpenSearch atau Ollama belum terjangkau). Berkas akan ikut diproses saat make index dijalankan."
+        )
+        return render_upload_page(request, message, True, 503)
 
-    if chunk_count == 0:
-        saved_path.unlink(missing_ok=True)
-        raise HTTPException(
-            status_code=422,
-            detail="Tidak ada teks yang bisa dibaca dari berkas ini (misalnya PDF hasil scan).",
+    if count == 0:
+        dest_path.unlink(missing_ok=True)
+        return render_upload_page(
+            request, "Tidak ada teks yang bisa dibaca dari berkas ini (misalnya PDF hasil scan).", True, 422
         )
 
-    return {
-        "status": "success",
-        "source": safe_name,
-        "chunks": chunk_count,
-        "index": OPENSEARCH_INDEX,
-        "saved_to": str(saved_path),
-    }
+    message = f"Dokumen '{safe_name}' berhasil diunggah dan di-index ({count} chunk)."
+    return render_upload_page(request, message)
 
 
 @app.get("/documents")
