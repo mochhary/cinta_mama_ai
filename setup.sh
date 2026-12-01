@@ -64,12 +64,15 @@ done
 echo "[OK] Service OpenSearch siap di http://localhost:9200."
 
 # 6. Periksa dan jalankan Indexing data jika index OpenSearch masih kosong
-DOC_COUNT=$(curl -s "http://localhost:9200/knowledge_base/_count" 2>/dev/null | grep -o '"count":[0-9]*' | cut -d: -f2 || echo "0")
+DOC_COUNT=$(curl -s "http://localhost:9200/cinta-mama-chunks/_count" 2>/dev/null | grep -o '"count":[0-9]*' | cut -d: -f2 || echo "0")
 if [ -z "$DOC_COUNT" ] || [ "$DOC_COUNT" -eq 0 ]; then
-    echo "[INFO] Indeks knowledge_base masih kosong. Menjalankan indexing otomatis..."
+    echo "[INFO] Indeks cinta-mama-chunks masih kosong. Menjalankan indexing otomatis via app/ingest.py..."
     docker compose exec -T api python -c "
-from app.vectordb import index_knowledge_base
-index_knowledge_base()
+from app.ingest import ingest_documents
+from app.vector_store import VectorStore
+vs = VectorStore('http://opensearch:9200')
+total = ingest_documents('knowledge-base', vs, 'cinta-mama-chunks', 'http://ollama:11434')
+print(f'Total chunk ter-index: {total}')
 "
     echo "[OK] Data embedding berhasil diindeks ke OpenSearch."
 else

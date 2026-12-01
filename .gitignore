@@ -23,3 +23,6 @@ tunnel.log
 # Private Local Documentation / Handouts (Not for Git)
 docs/
 
+
+# Berkas yang di-upload lewat web (POST /documents/upload)
+knowledge-base/uploads/

@@ -1,7 +1,9 @@
+import json
 import os
+import re
 from pathlib import Path
 from typing import Optional
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.responses import HTMLResponse, StreamingResponse
 import httpx
 from pydantic import BaseModel
@@ -21,6 +23,7 @@ app = FastAPI(
 )
 
 from app.embeddings import embed_text
+from app.ingest import ingest_document
 from app.vector_store import VectorStore
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -30,12 +33,15 @@ OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://ollama:11434")
 DEFAULT_MODEL = os.getenv("OLLAMA_MODEL", "llama3.2:3b")
 
 OPENSEARCH_BASE_URL = os.getenv("OPENSEARCH_BASE_URL", "http://opensearch:9200")
-OPENSEARCH_INDEX = os.getenv("OPENSEARCH_INDEX", "cinta-mama-docs")
-RAG_TOP_K = int(os.getenv("RAG_TOP_K", "3"))
+OPENSEARCH_INDEX = os.getenv("OPENSEARCH_INDEX", "cinta-mama-chunks")
+RAG_TOP_K = int(os.getenv("RAG_TOP_K", "6"))
 
 vector_store = VectorStore(base_url=OPENSEARCH_BASE_URL)
 
 KNOWLEDGE_BASE_PATH = os.environ.get("KNOWLEDGE_BASE_PATH", "/app/knowledge-base")
+UPLOAD_DIR = Path(KNOWLEDGE_BASE_PATH) / "uploads"
+UPLOAD_EXTENSIONS = (".pdf", ".md", ".txt")
+MAX_UPLOAD_MB = int(os.getenv("MAX_UPLOAD_MB", "20"))
 
 
 def retrieve_rag_context(query: str, top_k: int = RAG_TOP_K) -> tuple[str, list[dict]]:
@@ -57,6 +63,13 @@ def retrieve_rag_context(query: str, top_k: int = RAG_TOP_K) -> tuple[str, list[
         return "\n\n".join(context_parts), hits
     except Exception:
         return "", []
+
+def stream_error_message(e: Exception) -> str:
+    """Pesan galat yang tetap informatif walau str(e) kosong (misalnya timeout)."""
+    if isinstance(e, httpx.TimeoutException):
+        return "Ollama terlalu lama merespons (timeout). Coba lagi atau tambah RAM Docker."
+    return f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
+
 
 class GenerateRequest(BaseModel):
     prompt: str
@@ -163,6 +176,67 @@ async def health_check():
     }
 
 
+@app.post("/documents/upload")
+def upload_document(file: UploadFile = File(...)):
+    """Upload satu berkas (.pdf/.md/.txt), pecah jadi chunk, embed, lalu simpan ke OpenSearch.
+
+    Didefinisikan sebagai fungsi biasa (bukan async) supaya proses embedding yang lama
+    berjalan di thread terpisah dan tidak memblokir endpoint lain.
+    """
+    original_name = os.path.basename(file.filename or "")
+    safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", original_name)
+    if not safe_name or not safe_name.lower().endswith(UPLOAD_EXTENSIONS):
+        raise HTTPException(status_code=400, detail="Format berkas harus .pdf, .md, atau .txt")
+
+    data = file.file.read()
+    if not data:
+        raise HTTPException(status_code=400, detail="Berkas kosong")
+    if len(data) > MAX_UPLOAD_MB * 1024 * 1024:
+        raise HTTPException(status_code=413, detail=f"Ukuran berkas melebihi {MAX_UPLOAD_MB} MB")
+    if safe_name.lower().endswith(".pdf") and not data.startswith(b"%PDF"):
+        raise HTTPException(status_code=400, detail="Berkas bukan PDF yang valid")
+
+    UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    saved_path = UPLOAD_DIR / safe_name
+    saved_path.write_bytes(data)
+
+    try:
+        chunk_count = ingest_document(str(saved_path), vector_store, OPENSEARCH_INDEX, OLLAMA_BASE_URL)
+    except Exception as e:
+        saved_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=500, detail=f"Gagal memproses berkas: {e}")
+
+    if chunk_count == 0:
+        saved_path.unlink(missing_ok=True)
+        raise HTTPException(
+            status_code=422,
+            detail="Tidak ada teks yang bisa dibaca dari berkas ini (misalnya PDF hasil scan).",
+        )
+
+    return {
+        "status": "success",
+        "source": safe_name,
+        "chunks": chunk_count,
+        "index": OPENSEARCH_INDEX,
+        "saved_to": str(saved_path),
+    }
+
+
+@app.get("/documents")
+def list_documents():
+    """Daftar berkas yang tersimpan di indeks chunk beserta jumlah chunk-nya."""
+    try:
+        sources = vector_store.list_sources(OPENSEARCH_INDEX)
+    except Exception as e:
+        raise HTTPException(status_code=503, detail=f"Tidak dapat membaca OpenSearch: {e}")
+    return {
+        "index": OPENSEARCH_INDEX,
+        "total_documents": len(sources),
+        "total_chunks": sum(s["chunks"] for s in sources),
+        "documents": sources,
+    }
+
+
 @app.post("/generate")
 async def generate_post(request: GenerateRequest):
     return await call_ollama_generate(request.prompt)
@@ -206,7 +280,7 @@ async def generate_stream_endpoint(request: GenerateRequest):
         except httpx.ConnectError:
             yield '{"error": "Tidak dapat terhubung ke Ollama container."}\n'
         except Exception as e:
-            yield f'{{"error": "{str(e)}"}}\n'
+            yield json.dumps({"error": stream_error_message(e)}) + "\n"
         finally:
             await client.aclose()
 
@@ -255,7 +329,7 @@ async def chat_stream_endpoint(request: ChatStreamRequest):
         except httpx.ConnectError:
             yield '{"error": "Tidak dapat terhubung ke Ollama container."}\n'
         except Exception as e:
-            yield f'{{"error": "{str(e)}"}}\n'
+            yield json.dumps({"error": stream_error_message(e)}) + "\n"
         finally:
             await client.aclose()
 

@@ -6,7 +6,7 @@ import re
 import time
 from typing import Any, Dict, List
 from pypdf import PdfReader
-from app.embeddings import embed_text
+from app.embeddings import embed_batch
 from app.vector_store import VectorStore
 from app.tokens import count_tokens
 
@@ -42,39 +42,97 @@ def extract_text(file_path: str) -> str:
         return f.read()
 
 
+CHUNK_SIZE = int(os.environ.get("CHUNK_SIZE", "500"))
+CHUNK_OVERLAP = int(os.environ.get("CHUNK_OVERLAP", "50"))
+EMBED_BATCH_SIZE = 32
+SUPPORTED_EXTENSIONS = (".md", ".txt", ".pdf")
+# Berkas yang dilewati saat ingest massal (dipisah koma). Default: PDF MDN 1.888 halaman.
+INGEST_EXCLUDE = {
+    name.strip()
+    for name in os.environ.get("INGEST_EXCLUDE", "javascript_mdn_docs.pdf").split(",")
+    if name.strip()
+}
+
+
+def chunk_text(text: str, chunk_size: int = 500, overlap: int = 50) -> list[str]:
+    """Memotong teks menjadi potongan chunk_size karakter dengan overlap karakter."""
+    if overlap >= chunk_size:
+        raise ValueError("overlap harus lebih kecil dari chunk_size")
+    chunks = []
+    start = 0
+    while start < len(text):
+        end = start + chunk_size
+        chunks.append(text[start:end])
+        if end >= len(text):
+            break
+        start = end - overlap
+    return chunks
+
+
+def ingest_document(
+    file_path: str,
+    vector_store: VectorStore,
+    index_name: str,
+    ollama_base_url: str,
+    chunk_size: int = CHUNK_SIZE,
+    overlap: int = CHUNK_OVERLAP,
+) -> int:
+    """Memecah satu berkas menjadi chunk, meng-embed tiap chunk, lalu menyimpannya.
+
+    Mengembalikan jumlah chunk yang tersimpan. Chunk lama dari berkas yang sama
+    dihapus dulu, supaya ingest ulang tidak meninggalkan chunk usang.
+    """
+    vector_store.ensure_index(index_name)
+
+    filename = os.path.basename(file_path)
+    content = extract_text(file_path)
+    chunks = [c for c in chunk_text(content, chunk_size=chunk_size, overlap=overlap) if c.strip()]
+    if not chunks:
+        return 0
+
+    vector_store.delete_by_source(index_name, filename)
+
+    total = len(chunks)
+    for batch_start in range(0, total, EMBED_BATCH_SIZE):
+        batch = chunks[batch_start:batch_start + EMBED_BATCH_SIZE]
+        embeddings = embed_batch(batch, base_url=ollama_base_url)
+        docs = []
+        for offset, (chunk, embedding) in enumerate(zip(batch, embeddings)):
+            i = batch_start + offset
+            docs.append({
+                "doc_id": f"{filename}-{i}",
+                "text": chunk,
+                "embedding": embedding,
+                "metadata": {"source": filename, "chunk_index": i, "total_chunks": total},
+            })
+        vector_store.bulk_index(index_name, docs)
+
+    return total
+
+
+def find_ingest_files(knowledge_base_path: str) -> list[str]:
+    """Mencari semua berkas .md, .txt, dan .pdf di dalam knowledge-base (termasuk subfolder)."""
+    files = []
+    for root, _dirs, names in os.walk(knowledge_base_path):
+        for name in names:
+            if name.lower().endswith(SUPPORTED_EXTENSIONS) and name not in INGEST_EXCLUDE:
+                files.append(os.path.join(root, name))
+    return sorted(files)
+
+
 def ingest_documents(
     knowledge_base_path: str,
     vector_store: VectorStore,
     index_name: str,
     ollama_base_url: str,
 ) -> int:
-    """Menyimpan seluruh berkas SOP pemrograman dari knowledge-base ke OpenSearch."""
-    vector_store.ensure_index(index_name)
-    count = 0
-
-    # Cari berkas SOP (sop-*.md) di root knowledge-base atau di subfolder programming/
-    sop_files = sorted(glob.glob(os.path.join(knowledge_base_path, "sop-*.md")))
-    if not sop_files:
-        sop_files = sorted(glob.glob(os.path.join(knowledge_base_path, "programming", "sop-*.md")))
-    if not sop_files and os.path.exists(knowledge_base_path):
-        sop_files = sorted(glob.glob(os.path.join(knowledge_base_path, "*.md")))
-
-    for file_path in sop_files:
-        filename = os.path.basename(file_path)
-        text = extract_text(file_path)
-        if not text or len(text.strip()) < 10:
+    """Meng-ingest semua berkas di knowledge-base per chunk. Mengembalikan total chunk."""
+    total_chunks = 0
+    for file_path in find_ingest_files(knowledge_base_path):
+        if not os.path.isfile(file_path):  # berkas terhapus saat proses berjalan
             continue
-        # Buat vektor embedding dokumen utuh
-        embedding = embed_text(text[:3000], base_url=ollama_base_url)
-        vector_store.index_document(
-            index_name,
-            doc_id=filename,
-            text=text,
-            embedding=embedding,
-            metadata={"source": filename, "category": "programming-sop"},
-        )
-        count += 1
-    return count
+        total_chunks += ingest_document(file_path, vector_store, index_name, ollama_base_url)
+    return total_chunks
 
 
 def parse_sop(file_path: str) -> Dict[str, Any]:
