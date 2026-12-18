@@ -10,13 +10,10 @@ from fastapi.templating import Jinja2Templates
 import httpx
 from pydantic import BaseModel
 
-try:
-    from app.system_prompt import SYSTEM_PROMPT
-except ImportError:
-    try:
-        from system_prompt import SYSTEM_PROMPT
-    except ImportError:
-        SYSTEM_PROMPT = "Kamu adalah CintaMamaAI, asisten AI yang hangat, penuh kasih, dan bijaksana untuk keluarga."
+from app.system_prompt import build_system_prompt
+
+# Temperature rendah agar jawaban konsisten dan patuh aturan (materi Prompt Engineering: 0.3)
+LLM_OPTIONS = {"temperature": float(os.getenv("LLM_TEMPERATURE", "0.3"))}
 
 app = FastAPI(
     title="CintaMamaAI API",
@@ -75,6 +72,11 @@ def retrieve_rag_context(query: str, top_k: int = RAG_TOP_K) -> tuple[str, list[
     except Exception:
         return "", []
 
+
+def hit_sources(hits: list[dict]) -> list[str]:
+    """Nama berkas sumber dari hasil retrieval, untuk disebut eksplisit di system prompt."""
+    return [h.get("_source", {}).get("metadata", {}).get("source", h.get("_id", "")) for h in hits]
+
 def stream_error_message(e: Exception) -> str:
     """Pesan galat yang tetap informatif walau str(e) kosong (misalnya timeout)."""
     if isinstance(e, httpx.TimeoutException):
@@ -117,10 +119,8 @@ async def get_available_model(client: httpx.AsyncClient) -> str:
 
 
 async def call_ollama_generate(prompt: str):
-    system_prompt = SYSTEM_PROMPT
-    context_str, _ = retrieve_rag_context(prompt, top_k=RAG_TOP_K)
-    if context_str:
-        system_prompt += f"\n\nKonteks dari Knowledge Base Dokumentasi & SOP Pemrograman CintaMamaAI:\n{context_str}\n\nInstruksi: Utamakan penggunaan fakta teknis, konfigurasi, dan langkah operasional dari konteks di atas."
+    context_str, hits = retrieve_rag_context(prompt, top_k=RAG_TOP_K)
+    system_prompt = build_system_prompt(context_str, hit_sources(hits))
 
     async with httpx.AsyncClient(timeout=120.0) as client:
         selected_model = await get_available_model(client)
@@ -130,6 +130,7 @@ async def call_ollama_generate(prompt: str):
             "prompt": prompt,
             "system": system_prompt,
             "stream": False,
+            "options": LLM_OPTIONS,
         }
 
         try:
@@ -308,10 +309,8 @@ async def generate_get(prompt: str):
 @app.post("/generate/stream")
 async def generate_stream_endpoint(request: GenerateRequest):
     """Stream token dan telemetri langsung dari Ollama baris demi baris dengan persona CintaMamaAI + RAG."""
-    system_prompt = SYSTEM_PROMPT
-    context_str, _ = retrieve_rag_context(request.prompt, top_k=RAG_TOP_K)
-    if context_str:
-        system_prompt += f"\n\nKonteks dari Knowledge Base Dokumentasi & SOP Pemrograman CintaMamaAI:\n{context_str}\n\nInstruksi: Utamakan penggunaan fakta teknis, konfigurasi, dan langkah operasional dari konteks di atas."
+    context_str, hits = retrieve_rag_context(request.prompt, top_k=RAG_TOP_K)
+    system_prompt = build_system_prompt(context_str, hit_sources(hits))
 
     async with httpx.AsyncClient(timeout=120.0) as check_client:
         selected_model = await get_available_model(check_client)
@@ -322,6 +321,7 @@ async def generate_stream_endpoint(request: GenerateRequest):
         "prompt": request.prompt,
         "system": system_prompt,
         "stream": True,
+        "options": LLM_OPTIONS,
     }
 
     async def stream_generator():
@@ -357,10 +357,8 @@ async def chat_stream_endpoint(request: ChatStreamRequest):
     recent = request.messages[-5:]  # history window
     user_query = recent[-1].content
 
-    system_prompt = SYSTEM_PROMPT
-    context_str, _ = retrieve_rag_context(user_query, top_k=RAG_TOP_K)
-    if context_str:
-        system_prompt += f"\n\nKonteks dari Knowledge Base Dokumentasi & SOP Pemrograman CintaMamaAI:\n{context_str}\n\nInstruksi: Utamakan penggunaan fakta teknis, konfigurasi, dan langkah operasional dari konteks di atas."
+    context_str, hits = retrieve_rag_context(user_query, top_k=RAG_TOP_K)
+    system_prompt = build_system_prompt(context_str, hit_sources(hits))
 
     async with httpx.AsyncClient(timeout=120.0) as check_client:
         selected_model = await get_available_model(check_client)
@@ -371,6 +369,7 @@ async def chat_stream_endpoint(request: ChatStreamRequest):
         "messages": [{"role": "system", "content": system_prompt}]
         + [{"role": m.role, "content": m.content} for m in recent],
         "stream": True,
+        "options": LLM_OPTIONS,
     }
 
     async def stream_generator():
