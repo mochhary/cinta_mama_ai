@@ -1,6 +1,10 @@
 import json
+import logging
 import os
 import re
+import time
+from contextlib import nullcontext
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile
@@ -8,6 +12,7 @@ from fastapi.responses import HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 import httpx
+from langfuse import get_client, propagate_attributes
 from pydantic import BaseModel
 
 from app.system_prompt import build_system_prompt
@@ -30,12 +35,99 @@ TEMPLATE_PATH = BASE_DIR / "templates" / "index.html"
 templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
 app.mount("/static", StaticFiles(directory=str(BASE_DIR / "static")), name="static")
 
+logger = logging.getLogger(__name__)
+LANGFUSE_ENABLED = os.getenv("LANGFUSE_ENABLED", "true").strip().lower() not in ("false", "0", "no", "off")
+LANGFUSE_CAPTURE_CONTENT = os.getenv("LANGFUSE_CAPTURE_CONTENT", "true").strip().lower() in ("true", "1", "yes", "on")
+LANGFUSE_CONFIGURED = bool(os.getenv("LANGFUSE_PUBLIC_KEY") and os.getenv("LANGFUSE_SECRET_KEY"))
+LANGFUSE_PROMPT_NAME = os.getenv("LANGFUSE_PROMPT_NAME", "cintamama-system-prompt")
+LANGFUSE_PROMPT_VERSION = os.getenv("LANGFUSE_PROMPT_VERSION", "1")
+langfuse_client = get_client() if LANGFUSE_ENABLED and LANGFUSE_CONFIGURED else None
+
+if not LANGFUSE_ENABLED:
+    logger.info("Langfuse tracing dinonaktifkan melalui LANGFUSE_ENABLED.")
+elif not LANGFUSE_CONFIGURED:
+    logger.warning("Langfuse tracing dinonaktifkan: LANGFUSE_PUBLIC_KEY atau LANGFUSE_SECRET_KEY belum diatur.")
+else:
+    logger.info("Langfuse tracing aktif; isi prompt/response: %s", LANGFUSE_CAPTURE_CONTENT)
+
+
+def start_observation(name: str, as_type: str = "span", **attributes):
+    if langfuse_client is None:
+        return nullcontext()
+    return langfuse_client.start_as_current_observation(as_type=as_type, name=name, **attributes)
+
+
+def captured_input(value: object) -> dict:
+    return {"input": value} if LANGFUSE_CAPTURE_CONTENT else {}
+
+
+def captured_output(value: object) -> dict:
+    return {"output": value} if LANGFUSE_CAPTURE_CONTENT else {}
+
+
+def update_observation(observation, **attributes) -> None:
+    if observation is not None:
+        observation.update(**attributes)
+
+
+def trace_topics(hits: list[dict], query: str) -> list[str]:
+    normalized_query = query.lower()
+    query_topics = {
+        language
+        for language in (
+            "javascript", "typescript", "golang", "python", "java", "kotlin", "php",
+            "ruby", "rust", "sql", "swift", "dart", "csharp", "cpp", "c",
+        )
+        if re.search(rf"\b{re.escape(language)}\b", normalized_query)
+    }
+    if query_topics:
+        return sorted(query_topics)
+
+    topics = set()
+    for hit in hits:
+        source = os.path.basename(hit.get("_source", {}).get("metadata", {}).get("source", "")).lower()
+        match = re.match(r"sop-setup-environment-(.+)\.md$", source)
+        if match:
+            topics.add(match.group(1))
+        elif source.endswith("_docs.pdf"):
+            topics.add(source.removesuffix("_docs.pdf"))
+
+    return sorted(topics or {"programming"})
+
+
+def ollama_usage_details(stats: dict) -> dict:
+    prompt_tokens = stats.get("prompt_eval_count")
+    completion_tokens = stats.get("eval_count")
+    if not isinstance(prompt_tokens, int) or not isinstance(completion_tokens, int):
+        return {}
+    return {
+        "input": prompt_tokens,
+        "output": completion_tokens,
+        "total": prompt_tokens + completion_tokens,
+    }
+
+
+def score_retrieval(hits: list[dict]) -> None:
+    if langfuse_client is None or not hits:
+        return
+    score = hits[0].get("_score")
+    if isinstance(score, (int, float)):
+        langfuse_client.score_current_trace(
+            name="retrieval_similarity",
+            value=float(score),
+            data_type="NUMERIC",
+            comment="Skor kemiripan hasil OpenSearch teratas; bukan penilaian kualitas jawaban.",
+        )
+
+
 OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://ollama:11434")
 DEFAULT_MODEL = os.getenv("OLLAMA_MODEL", "llama3.2:3b")
 
 OPENSEARCH_BASE_URL = os.getenv("OPENSEARCH_BASE_URL", "http://opensearch:9200")
 OPENSEARCH_INDEX = os.getenv("OPENSEARCH_INDEX", "cinta-mama-chunks")
 RAG_TOP_K = int(os.getenv("RAG_TOP_K", "6"))
+
+
 
 vector_store = VectorStore(base_url=OPENSEARCH_BASE_URL)
 
@@ -54,23 +146,36 @@ def list_knowledge_base_documents() -> list[str]:
 
 def retrieve_rag_context(query: str, top_k: int = RAG_TOP_K) -> tuple[str, list[dict]]:
     """Melakukan pencarian semantik ke OpenSearch dan menyusun konteks dokumen RAG."""
-    try:
-        query_embedding = embed_text(query, base_url=OLLAMA_BASE_URL)
-        hits = vector_store.search(OPENSEARCH_INDEX, query_embedding, k=top_k)
-        if not hits:
+    with start_observation("rag-retrieval", **captured_input({"query": query, "top_k": top_k})) as observation:
+        try:
+            query_embedding = embed_text(query, base_url=OLLAMA_BASE_URL)
+            hits = vector_store.search(OPENSEARCH_INDEX, query_embedding, k=top_k)
+            if not hits:
+                update_observation(observation, metadata={"top_k": top_k, "retrieved_chunks": 0})
+                return "", []
+
+            context_parts = []
+            for hit in hits:
+                doc_id = hit.get("_id", "doc")
+                score = hit.get("_score", 0.0)
+                source_text = hit.get("_source", {}).get("text", "")
+                snippet = source_text[:1200]
+                context_parts.append(f"- [Dokumen: {doc_id} | Skor: {score:.4f}]\n{snippet}")
+
+            sources = [hit.get("_source", {}).get("metadata", {}).get("source", "") for hit in hits]
+            update_observation(
+                observation,
+                metadata={"top_k": top_k, "retrieved_chunks": len(hits), "sources": sources},
+            )
+            return "\n\n".join(context_parts), hits
+        except Exception as exc:
+            update_observation(
+                observation,
+                level="ERROR",
+                status_message=f"RAG retrieval failed: {type(exc).__name__}",
+                metadata={"top_k": top_k},
+            )
             return "", []
-
-        context_parts = []
-        for hit in hits:
-            doc_id = hit.get("_id", "doc")
-            score = hit.get("_score", 0.0)
-            source_text = hit.get("_source", {}).get("text", "")
-            snippet = source_text[:1200]
-            context_parts.append(f"- [Dokumen: {doc_id} | Skor: {score:.4f}]\n{snippet}")
-
-        return "\n\n".join(context_parts), hits
-    except Exception:
-        return "", []
 
 
 def hit_sources(hits: list[dict]) -> list[str]:
@@ -119,48 +224,106 @@ async def get_available_model(client: httpx.AsyncClient) -> str:
 
 
 async def call_ollama_generate(prompt: str):
-    context_str, hits = retrieve_rag_context(prompt, top_k=RAG_TOP_K)
-    system_prompt = build_system_prompt(context_str, hit_sources(hits))
+    initial_topics = trace_topics([], prompt)
+    with (
+        start_observation(
+            "cintamama-generate",
+            metadata={"prompt_name": LANGFUSE_PROMPT_NAME, "prompt_version": LANGFUSE_PROMPT_VERSION},
+            **captured_input({"prompt": prompt}),
+        ) as request_observation,
+        propagate_attributes(
+            tags=["cintamama-ai", "rag", "endpoint:generate"]
+            + [f"topic:{topic}" for topic in initial_topics],
+            prompt={"name": LANGFUSE_PROMPT_NAME, "version": LANGFUSE_PROMPT_VERSION},
+        ),
+    ):
+        context_str, hits = retrieve_rag_context(prompt, top_k=RAG_TOP_K)
+        topics = trace_topics(hits, prompt)
+        score_retrieval(hits)
+        system_prompt = build_system_prompt(context_str, hit_sources(hits))
 
-    async with httpx.AsyncClient(timeout=120.0) as client:
-        selected_model = await get_available_model(client)
-        url = f"{OLLAMA_BASE_URL}/api/generate"
-        payload = {
-            "model": selected_model,
-            "prompt": prompt,
-            "system": system_prompt,
-            "stream": False,
-            "options": LLM_OPTIONS,
-        }
-
-        try:
-            response = await client.post(url, json=payload)
-            response.raise_for_status()
-            data = response.json()
-            return {
-                "status": "success",
-                "brand": "CintaMamaAI",
+        async with httpx.AsyncClient(timeout=120.0) as client:
+            selected_model = await get_available_model(client)
+            url = f"{OLLAMA_BASE_URL}/api/generate"
+            payload = {
                 "model": selected_model,
-                "response": data.get("response", ""),
-                "done": data.get("done", True),
-                "total_duration": data.get("total_duration"),
-                "load_duration": data.get("load_duration"),
-                "prompt_eval_count": data.get("prompt_eval_count"),
-                "eval_count": data.get("eval_count"),
-                "eval_duration": data.get("eval_duration"),
+                "prompt": prompt,
+                "system": system_prompt,
+                "stream": False,
+                "options": LLM_OPTIONS,
             }
-        except httpx.ConnectError:
-            raise HTTPException(
-                status_code=503,
-                detail=f"Tidak dapat terhubung ke Ollama service di {OLLAMA_BASE_URL}. Pastikan container Ollama aktif.",
-            )
-        except httpx.HTTPStatusError as e:
-            raise HTTPException(
-                status_code=e.response.status_code,
-                detail=f"Ollama error: {e.response.text}",
-            )
-        except Exception as e:
-            raise HTTPException(status_code=500, detail=str(e))
+
+            try:
+                with start_observation(
+                    "ollama-generate",
+                    as_type="generation",
+                    model=selected_model,
+                    metadata={
+                        "prompt_name": LANGFUSE_PROMPT_NAME,
+                        "prompt_version": LANGFUSE_PROMPT_VERSION,
+                        "topics": topics,
+                    },
+                    **captured_input({"prompt": prompt, "system": system_prompt}),
+                ) as generation:
+                    response = await client.post(url, json=payload)
+                    response.raise_for_status()
+                    data = response.json()
+                    cost_details = {"input": 0.0, "output": 0.0, "total": 0.0}
+                    generation_metadata = {
+                        "total_duration_ns": data.get("total_duration"),
+                        "load_duration_ns": data.get("load_duration"),
+                        "prompt_tokens": data.get("prompt_eval_count"),
+                        "completion_tokens": data.get("eval_count"),
+                        "prompt_name": LANGFUSE_PROMPT_NAME,
+                        "prompt_version": LANGFUSE_PROMPT_VERSION,
+                        "topics": topics,
+                        "cost_basis": "local Ollama; no provider billing",
+                    }
+                    update_observation(
+                        generation,
+                        **captured_output({"response": data.get("response", "")}),
+                        usage_details=ollama_usage_details(data),
+                        cost_details=cost_details,
+                        metadata=generation_metadata,
+                    )
+
+                update_observation(
+                    request_observation,
+                    **captured_output({"response": data.get("response", "")}),
+                    metadata={
+                        "model": selected_model,
+                        "prompt_name": LANGFUSE_PROMPT_NAME,
+                        "prompt_version": LANGFUSE_PROMPT_VERSION,
+                        "topics": topics,
+                        "retrieved_chunks": len(hits),
+                        "cost_usd": 0.0,
+                        "cost_basis": "local Ollama; no provider billing",
+                    },
+                )
+                return {
+                    "status": "success",
+                    "brand": "CintaMamaAI",
+                    "model": selected_model,
+                    "response": data.get("response", ""),
+                    "done": data.get("done", True),
+                    "total_duration": data.get("total_duration"),
+                    "load_duration": data.get("load_duration"),
+                    "prompt_eval_count": data.get("prompt_eval_count"),
+                    "eval_count": data.get("eval_count"),
+                    "eval_duration": data.get("eval_duration"),
+                }
+            except httpx.ConnectError:
+                raise HTTPException(
+                    status_code=503,
+                    detail=f"Tidak dapat terhubung ke Ollama service di {OLLAMA_BASE_URL}. Pastikan container Ollama aktif.",
+                )
+            except httpx.HTTPStatusError as e:
+                raise HTTPException(
+                    status_code=e.response.status_code,
+                    detail=f"Ollama error: {e.response.text}",
+                )
+            except Exception as e:
+                raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -306,43 +469,230 @@ async def generate_get(prompt: str):
     return await call_ollama_generate(prompt)
 
 
-@app.post("/generate/stream")
-async def generate_stream_endpoint(request: GenerateRequest):
-    """Stream token dan telemetri langsung dari Ollama baris demi baris dengan persona CintaMamaAI + RAG."""
-    context_str, hits = retrieve_rag_context(request.prompt, top_k=RAG_TOP_K)
-    system_prompt = build_system_prompt(context_str, hit_sources(hits))
-
-    async with httpx.AsyncClient(timeout=120.0) as check_client:
-        selected_model = await get_available_model(check_client)
-
-    url = f"{OLLAMA_BASE_URL}/api/generate"
-    payload = {
-        "model": selected_model,
-        "prompt": request.prompt,
-        "system": system_prompt,
-        "stream": True,
-        "options": LLM_OPTIONS,
+async def stream_ollama_response(prompt: str, recent_messages: Optional[list[Message]] = None):
+    chat_mode = recent_messages is not None
+    input_data = (
+        {"messages": [{"role": message.role, "content": message.content} for message in recent_messages]}
+        if recent_messages is not None
+        else {"prompt": prompt}
+    )
+    trace_name = "cintamama-chat" if chat_mode else "cintamama-generate-stream"
+    generation_name = "ollama-chat" if chat_mode else "ollama-generate-stream"
+    endpoint = "/api/chat" if chat_mode else "/api/generate"
+    endpoint_tag = "endpoint:chat" if chat_mode else "endpoint:generate"
+    initial_topics = trace_topics([], prompt)
+    prompt_reference = {"name": LANGFUSE_PROMPT_NAME, "version": LANGFUSE_PROMPT_VERSION}
+    trace_metadata = {
+        "prompt_name": LANGFUSE_PROMPT_NAME,
+        "prompt_version": LANGFUSE_PROMPT_VERSION,
+        "topics": initial_topics,
     }
 
-    async def stream_generator():
+    with (
+        start_observation(
+            trace_name,
+            metadata=trace_metadata,
+            **captured_input(input_data),
+        ) as request_observation,
+        propagate_attributes(
+            tags=["cintamama-ai", "rag", endpoint_tag]
+            + [f"topic:{topic}" for topic in initial_topics],
+            prompt=prompt_reference,
+        ),
+    ):
+        context_str, hits = retrieve_rag_context(prompt, top_k=RAG_TOP_K)
+        topics = trace_topics(hits, prompt)
+        score_retrieval(hits)
+        system_prompt = build_system_prompt(context_str, hit_sources(hits))
+
+        async with httpx.AsyncClient(timeout=120.0) as check_client:
+            selected_model = await get_available_model(check_client)
+
+        if chat_mode:
+            payload = {
+                "model": selected_model,
+                "messages": [{"role": "system", "content": system_prompt}]
+                + [{"role": message.role, "content": message.content} for message in recent_messages],
+                "stream": True,
+                "options": LLM_OPTIONS,
+            }
+        else:
+            payload = {
+                "model": selected_model,
+                "prompt": prompt,
+                "system": system_prompt,
+                "stream": True,
+                "options": LLM_OPTIONS,
+            }
+
+        update_observation(
+            request_observation,
+            metadata={
+                "model": selected_model,
+                "endpoint": endpoint,
+                "retrieved_chunks": len(hits),
+                "prompt_name": LANGFUSE_PROMPT_NAME,
+                "prompt_version": LANGFUSE_PROMPT_VERSION,
+                "topics": topics,
+                "cost_usd": 0.0,
+                "cost_basis": "local Ollama; no provider billing",
+            },
+        )
+
         client = httpx.AsyncClient(timeout=180.0)
+        generation = None
+        output_parts = []
+        streamed_lines = 0
+        ollama_stats = {}
+        first_token_at = None
+        ttft_ms = None
+        request_started_at = None
         try:
-            async with client.stream("POST", url, json=payload) as response:
-                if response.status_code != 200:
-                    err_body = await response.aread()
-                    yield f'{{"error": "Ollama error: {err_body.decode()}"}}\n'
-                    return
-                async for line in response.aiter_lines():
-                    if line:
-                        yield f"{line}\n"
-        except httpx.ConnectError:
-            yield '{"error": "Tidak dapat terhubung ke Ollama container."}\n'
-        except Exception as e:
-            yield json.dumps({"error": stream_error_message(e)}) + "\n"
+            with (
+                propagate_attributes(
+                    tags=[f"topic:{topic}" for topic in topics],
+                    metadata={"topics": topics},
+                ),
+                start_observation(
+                    generation_name,
+                    as_type="generation",
+                    model=selected_model,
+                    model_parameters=LLM_OPTIONS,
+                    metadata={
+                        "prompt_name": LANGFUSE_PROMPT_NAME,
+                        "prompt_version": LANGFUSE_PROMPT_VERSION,
+                        "topics": topics,
+                    },
+                    **captured_input(input_data),
+                ) as generation,
+            ):
+                try:
+                    request_started_at = time.perf_counter()
+                    async with client.stream("POST", f"{OLLAMA_BASE_URL}{endpoint}", json=payload) as response:
+                        if response.status_code != 200:
+                            err_body = await response.aread()
+                            update_observation(
+                                generation,
+                                level="ERROR",
+                                status_message=f"Ollama returned HTTP {response.status_code}",
+                            )
+                            update_observation(
+                                request_observation,
+                                level="ERROR",
+                                status_message=f"Ollama returned HTTP {response.status_code}",
+                            )
+                            yield f'{{"error": "Ollama error: {err_body.decode()}"}}\n'
+                            return
+
+                        async for line in response.aiter_lines():
+                            if not line:
+                                continue
+                            streamed_lines += 1
+                            try:
+                                chunk = json.loads(line)
+                                content = (
+                                    chunk.get("message", {}).get("content", "")
+                                    if chat_mode
+                                    else chunk.get("response", "")
+                                )
+                                if content:
+                                    if first_token_at is None:
+                                        first_token_at = datetime.now(timezone.utc)
+                                        ttft_ms = (time.perf_counter() - request_started_at) * 1000
+                                    if LANGFUSE_CAPTURE_CONTENT:
+                                        output_parts.append(content)
+                                if chunk.get("done"):
+                                    ollama_stats = {
+                                        key: chunk.get(key)
+                                        for key in (
+                                            "total_duration",
+                                            "load_duration",
+                                            "prompt_eval_count",
+                                            "eval_count",
+                                            "eval_duration",
+                                        )
+                                    }
+                            except (json.JSONDecodeError, AttributeError, TypeError):
+                                pass
+                            yield f"{line}\n"
+                except httpx.ConnectError:
+                    update_observation(
+                        generation,
+                        level="ERROR",
+                        status_message="Tidak dapat terhubung ke Ollama.",
+                    )
+                    update_observation(
+                        request_observation,
+                        level="ERROR",
+                        status_message="Tidak dapat terhubung ke Ollama.",
+                    )
+                    yield '{"error": "Tidak dapat terhubung ke Ollama container."}\n'
+                except Exception as exc:
+                    update_observation(
+                        generation,
+                        level="ERROR",
+                        status_message=f"{type(exc).__name__}: {stream_error_message(exc)}",
+                    )
+                    update_observation(
+                        request_observation,
+                        level="ERROR",
+                        status_message=f"{type(exc).__name__}: {stream_error_message(exc)}",
+                    )
+                    yield json.dumps({"error": stream_error_message(exc)}) + "\n"
+                else:
+                    response_text = "".join(output_parts)
+                    generation_metadata = {
+                        "streamed_lines": streamed_lines,
+                        "time_to_first_token_ms": round(ttft_ms, 2) if ttft_ms is not None else None,
+                        "total_duration_ns": ollama_stats.get("total_duration"),
+                        "load_duration_ns": ollama_stats.get("load_duration"),
+                        "eval_duration_ns": ollama_stats.get("eval_duration"),
+                        "prompt_name": LANGFUSE_PROMPT_NAME,
+                        "prompt_version": LANGFUSE_PROMPT_VERSION,
+                        "topics": topics,
+                        "cost_basis": "local Ollama; no provider billing",
+                    }
+                    generation_updates = {
+                        **captured_output({"response": response_text}),
+                        "usage_details": ollama_usage_details(ollama_stats),
+                        "cost_details": {"input": 0.0, "output": 0.0, "total": 0.0},
+                        "metadata": generation_metadata,
+                    }
+                    if first_token_at is not None:
+                        generation_updates["completion_start_time"] = first_token_at
+                    update_observation(
+                        generation,
+                        **generation_updates,
+                    )
+                    update_observation(
+                        request_observation,
+                        **captured_output({"response": response_text}),
+                        metadata={
+                            "model": selected_model,
+                            "endpoint": endpoint,
+                            "retrieved_chunks": len(hits),
+                            "streamed_lines": streamed_lines,
+                            "time_to_first_token_ms": round(ttft_ms, 2) if ttft_ms is not None else None,
+                            "prompt_tokens": ollama_stats.get("prompt_eval_count"),
+                            "completion_tokens": ollama_stats.get("eval_count"),
+                            "prompt_name": LANGFUSE_PROMPT_NAME,
+                            "prompt_version": LANGFUSE_PROMPT_VERSION,
+                            "topics": topics,
+                            "cost_usd": 0.0,
+                            "cost_basis": "local Ollama; no provider billing",
+                        },
+                    )
         finally:
             await client.aclose()
 
-    return StreamingResponse(stream_generator(), media_type="application/x-ndjson")
+
+@app.post("/generate/stream")
+async def generate_stream_endpoint(request: GenerateRequest):
+    """Stream token dan telemetri langsung dari Ollama baris demi baris dengan persona CintaMamaAI + RAG."""
+    return StreamingResponse(
+        stream_ollama_response(request.prompt),
+        media_type="application/x-ndjson",
+    )
 
 
 @app.post("/chat/stream")
@@ -354,40 +704,8 @@ async def chat_stream_endpoint(request: ChatStreamRequest):
             detail="messages harus non-kosong dan elemen terakhir harus role 'user'",
         )
 
-    recent = request.messages[-5:]  # history window
-    user_query = recent[-1].content
-
-    context_str, hits = retrieve_rag_context(user_query, top_k=RAG_TOP_K)
-    system_prompt = build_system_prompt(context_str, hit_sources(hits))
-
-    async with httpx.AsyncClient(timeout=120.0) as check_client:
-        selected_model = await get_available_model(check_client)
-
-    url = f"{OLLAMA_BASE_URL}/api/chat"
-    payload = {
-        "model": selected_model,
-        "messages": [{"role": "system", "content": system_prompt}]
-        + [{"role": m.role, "content": m.content} for m in recent],
-        "stream": True,
-        "options": LLM_OPTIONS,
-    }
-
-    async def stream_generator():
-        client = httpx.AsyncClient(timeout=180.0)
-        try:
-            async with client.stream("POST", url, json=payload) as response:
-                if response.status_code != 200:
-                    err_body = await response.aread()
-                    yield f'{{"error": "Ollama error: {err_body.decode()}"}}\n'
-                    return
-                async for line in response.aiter_lines():
-                    if line:
-                        yield f"{line}\n"
-        except httpx.ConnectError:
-            yield '{"error": "Tidak dapat terhubung ke Ollama container."}\n'
-        except Exception as e:
-            yield json.dumps({"error": stream_error_message(e)}) + "\n"
-        finally:
-            await client.aclose()
-
-    return StreamingResponse(stream_generator(), media_type="application/x-ndjson")
+    recent = request.messages[-5:]
+    return StreamingResponse(
+        stream_ollama_response(recent[-1].content, recent_messages=recent),
+        media_type="application/x-ndjson",
+    )

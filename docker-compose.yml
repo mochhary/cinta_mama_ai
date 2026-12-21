@@ -55,6 +55,13 @@ services:
       - CHUNK_SIZE=500
       - CHUNK_OVERLAP=50
       - MAX_UPLOAD_MB=20
+      - LANGFUSE_ENABLED=${LANGFUSE_ENABLED:-true}
+      - LANGFUSE_PUBLIC_KEY=${LANGFUSE_PUBLIC_KEY:-}
+      - LANGFUSE_SECRET_KEY=${LANGFUSE_SECRET_KEY:-}
+      - LANGFUSE_BASE_URL=${LANGFUSE_BASE_URL:-https://cloud.langfuse.com}
+      - LANGFUSE_CAPTURE_CONTENT=${LANGFUSE_CAPTURE_CONTENT:-true}
+      - LANGFUSE_PROMPT_NAME=${LANGFUSE_PROMPT_NAME:-cintamama-system-prompt}
+      - LANGFUSE_PROMPT_VERSION=${LANGFUSE_PROMPT_VERSION:-1}
     depends_on:
       ollama:
         condition: service_healthy

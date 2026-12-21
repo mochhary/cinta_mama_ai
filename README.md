@@ -4,7 +4,7 @@ Sistem tanya-jawab pemrograman berbasis Retrieval-Augmented Generation (RAG) yan
 
 ## Fitur Utama
 
-- **Chatbot RAG** di `http://localhost:8000`: menjawab pertanyaan berdasarkan SOP setup environment 15 bahasa pemrograman dan dokumentasi resminya.
+- **Chatbot RAG** di `http://localhost:8000`: mengutamakan SOP setup environment 15 bahasa pemrograman dan dokumentasi resmi; jika tidak ada dokumen relevan, tetap menjawab pertanyaan pemrograman menggunakan pengetahuan teknis umum.
 - **Chunking**: setiap dokumen dipecah per 500 karakter dengan overlap 50 karakter, lalu tiap chunk di-embed dan disimpan sebagai satu entri di OpenSearch.
 - **Halaman Knowledge Base** di `http://localhost:8000/upload`: upload dokumen baru (`.md`, `.txt`, `.pdf`) lewat browser. Berkas langsung dipecah menjadi chunk, di-embed, disimpan, dan bisa langsung ditanyakan di chat tanpa restart.
 
@@ -148,6 +148,36 @@ Semua nilai diatur lewat environment variable service `api` di `docker-compose.y
 | `CHUNK_OVERLAP` | `50` | Overlap antar chunk (karakter) |
 | `MAX_UPLOAD_MB` | `20` | Batas ukuran berkas upload |
 | `INGEST_EXCLUDE` | `javascript_mdn_docs.pdf` | Berkas yang dilewati saat `make index` (dipisah koma). PDF MDN 1.888 halaman dilewati karena proses embedding-nya sangat lama. |
+| `LANGFUSE_ENABLED` | `true` | Aktifkan tracing jika public dan secret key tersedia |
+| `LANGFUSE_CAPTURE_CONTENT` | `true` | Simpan prompt, riwayat chat, dan jawaban di trace; ubah ke `false` untuk metadata saja |
+| `LANGFUSE_BASE_URL` | `https://cloud.langfuse.com` | URL Langfuse Cloud atau instance self-hosted |
+| `LANGFUSE_PROMPT_NAME` | `cintamama-system-prompt` | Nama prompt yang ditautkan pada trace |
+| `LANGFUSE_PROMPT_VERSION` | `1` | Versi prompt yang ditautkan pada trace |
+| `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY` | — | Kredensial project Langfuse dari `.env` |
+
+### Langfuse tracing
+
+Tambahkan kredensial project Langfuse ke `.env` (jangan commit berkas ini):
+
+```env
+LANGFUSE_PUBLIC_KEY=pk-lf-...
+LANGFUSE_SECRET_KEY=sk-lf-...
+LANGFUSE_BASE_URL=https://cloud.langfuse.com
+LANGFUSE_ENABLED=true
+LANGFUSE_CAPTURE_CONTENT=true
+LANGFUSE_PROMPT_NAME=cintamama-system-prompt
+LANGFUSE_PROMPT_VERSION=1
+```
+
+Bangun ulang service API agar SDK dan kredensial tersedia di container:
+
+```bash
+docker compose up -d --build api
+```
+
+Setiap request `/generate`, `/generate/stream`, dan `/chat/stream` menghasilkan trace berisi prompt/riwayat chat dan jawaban, dengan span retrieval RAG serta generation Ollama. Trace mencatat nama model dan prompt, topik dari sumber RAG, tag endpoint/topik, waktu ke token pertama, token input/output, dan skor kemiripan retrieval teratas. Skor tersebut bukan penilaian kualitas jawaban; evaluasi kualitas memerlukan feedback pengguna atau evaluator.
+
+Ollama berjalan lokal, jadi biaya provider dicatat `$0`; biaya listrik/perangkat tidak dihitung. Isi chat dikirim ke project Langfuse yang dikonfigurasi. Untuk menyimpan metadata saja, tetapkan `LANGFUSE_CAPTURE_CONTENT=false`.
 
 ---
 
