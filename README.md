@@ -156,36 +156,41 @@ Semua nilai diatur lewat environment variable service `api` di `docker-compose.y
 | `CHUNK_OVERLAP` | `50` | Overlap antar chunk (karakter) |
 | `MAX_UPLOAD_MB` | `20` | Batas ukuran berkas upload |
 | `INGEST_EXCLUDE` | `javascript_mdn_docs.pdf` | Berkas yang dilewati saat `make index` (dipisah koma). PDF MDN 1.888 halaman dilewati karena proses embedding-nya sangat lama. |
-| `LANGFUSE_ENABLED` | `true` | Aktifkan tracing jika public dan secret key tersedia |
+| `LANGFUSE_ENABLED` | `false` | Aktifkan tracing setelah API key project self-hosted tersedia |
 | `LANGFUSE_CAPTURE_CONTENT` | `true` | Simpan prompt, riwayat chat, dan jawaban di trace; ubah ke `false` untuk metadata saja |
-| `LANGFUSE_BASE_URL` | `https://cloud.langfuse.com` | URL Langfuse Cloud atau instance self-hosted |
+| `LANGFUSE_HOST` | `http://langfuse:3000` | Alamat service Langfuse v2 di jaringan Docker |
 | `LANGFUSE_PROMPT_NAME` | `cintamama-system-prompt` | Nama prompt yang ditautkan pada trace |
 | `LANGFUSE_PROMPT_VERSION` | `1` | Versi prompt yang ditautkan pada trace |
 | `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY` | — | Kredensial project Langfuse dari `.env` |
 
 ### Langfuse tracing
 
-Tambahkan kredensial project Langfuse ke `.env` (jangan commit berkas ini):
+Tracing sekarang mengikuti materi Module 21: **Langfuse v2 self-hosted**, bukan Langfuse Cloud. Compose menjalankan `langfuse` dan Postgres khusus `langfuse-db`; secret database, NextAuth, dan SALT disimpan di `.env` yang diabaikan Git. Untuk setup baru, salin template lalu isi tiga secret kosong dengan nilai acak:
 
-```env
-LANGFUSE_PUBLIC_KEY=pk-lf-...
-LANGFUSE_SECRET_KEY=sk-lf-...
-LANGFUSE_BASE_URL=https://cloud.langfuse.com
-LANGFUSE_ENABLED=true
-LANGFUSE_CAPTURE_CONTENT=true
-LANGFUSE_PROMPT_NAME=cintamama-system-prompt
-LANGFUSE_PROMPT_VERSION=1
+```powershell
+Copy-Item .env.example .env
+python -c "import secrets; print(secrets.token_hex(32))"
 ```
 
-Bangun ulang service API agar SDK dan kredensial tersedia di container:
+Jalankan perintah Python tiga kali dan gunakan setiap hasil untuk satu secret. Tracing disetel nonaktif sampai API key project lokal dipasang, supaya key Cloud lama tidak dikirim ke service lokal.
+
+Jalankan service Langfuse dan buka UI-nya:
 
 ```bash
-docker compose up -d --build api
+docker compose up -d langfuse-db langfuse
 ```
 
-Setiap request `/generate`, `/generate/stream`, dan `/chat/stream` menghasilkan trace berisi prompt/riwayat chat dan jawaban, dengan span retrieval RAG serta generation Ollama. Trace mencatat nama model dan prompt, topik dari sumber RAG, tag endpoint/topik, waktu ke token pertama, token input/output, dan skor kemiripan retrieval teratas. Skor tersebut bukan penilaian kualitas jawaban; evaluasi kualitas memerlukan feedback pengguna atau evaluator.
+Di `http://localhost:3000`, buat akun lokal, organization, dan project. Ambil public/secret key dari **Project Settings → API Keys**, lalu ganti `LANGFUSE_PUBLIC_KEY` dan `LANGFUSE_SECRET_KEY` di `.env`; setelah itu ubah `LANGFUSE_ENABLED=true`. Jangan commit `.env`.
 
-Ollama berjalan lokal, jadi biaya provider dicatat `$0`; biaya listrik/perangkat tidak dihitung. Isi chat dikirim ke project Langfuse yang dikonfigurasi. Untuk menyimpan metadata saja, tetapkan `LANGFUSE_CAPTURE_CONTENT=false`.
+Bangun ulang API agar menggunakan SDK v2 dan mengirim trace ke service lokal:
+
+```bash
+docker compose up -d --build api langfuse-db langfuse
+```
+
+Setiap request `/generate`, `/generate/stream`, dan `/chat/stream` menghasilkan satu trace dengan span `retrieval` serta generation Ollama. Trace menyimpan input/output, model, prompt, topik, tag, token usage, TTFT, dan score kemiripan retrieval. Stream ditutup dengan `flush()` dari dalam generator setelah token terakhir. Score retrieval bukan penilaian kualitas jawaban.
+
+Ollama berjalan lokal, jadi biaya provider dicatat sebagai `$0` di metadata; biaya listrik/perangkat tidak dihitung. Isi chat dikirim ke Langfuse self-hosted. Untuk menyimpan metadata saja, tetapkan `LANGFUSE_CAPTURE_CONTENT=false`.
 
 ---
 
