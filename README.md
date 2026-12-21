@@ -103,7 +103,10 @@ Buka `http://localhost:8000` dan ketik pertanyaan. Pertanyaan pertama paling lam
 3. Tunggu pesan *"... berhasil diunggah dan di-index (N chunk)"*. Berkas besar butuh beberapa menit (sekitar 2 chunk per detik).
 4. Berkas tersimpan di `knowledge-base/uploads/` dan langsung bisa ditanyakan di chat.
 
-Upload ulang berkas dengan nama yang sama akan menimpa chunk lamanya, bukan menduplikasi.
+Nama berkas yang sudah ada tidak dapat diunggah sebagai materi baru. Untuk mengubahnya, gunakan **Lihat / Ubah** pada berkas teks atau **Ganti berkas** pada dokumen yang sesuai; chunk indeks lama akan diperbarui.
+
+### CRUD Knowledge Base
+Di halaman **Knowledge Base**, materi teks `.md`/`.txt` dapat ditambahkan langsung, dibaca dan diedit, atau dihapus. Berkas `.md`, `.txt`, dan `.pdf` juga dapat diperbarui dengan berkas pengganti berformat sama. Penghapusan menghapus berkas serta chunk-nya dari OpenSearch.
 
 ### Memeriksa data di OpenSearch
 Buka `http://localhost:5601/app/dev_tools#/console`, lalu jalankan:
@@ -130,6 +133,11 @@ GET cinta-mama-chunks/_search
 | GET | `/upload` | Halaman Knowledge Base |
 | POST | `/upload` | Upload satu berkas (`multipart/form-data`, field `file`), lalu ingest berkas itu saja |
 | GET | `/documents` | Daftar dokumen di indeks chunk beserta jumlah chunk (JSON) |
+| GET | `/documents/content?path=...` | Membaca materi `.md`/`.txt` |
+| POST | `/documents/content` | Membuat materi teks baru (JSON: `filename`, `content`) |
+| PUT | `/documents/content?path=...` | Memperbarui materi teks (JSON: `content`) |
+| PUT | `/documents/file?path=...` | Mengganti berkas (multipart, field `file`) |
+| DELETE | `/documents/content?path=...` | Menghapus berkas dan chunk dari indeks |
 | POST | `/chat/stream` | Chat multi-turn dengan RAG, streaming |
 | POST | `/generate`, `/generate/stream` | Generate satu prompt dengan RAG |
 | GET | `/health` | Status layanan dan model aktif |

@@ -3,6 +3,7 @@ import logging
 import os
 import re
 import time
+import uuid
 from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
@@ -144,6 +145,77 @@ def list_knowledge_base_documents() -> list[str]:
     return [os.path.relpath(p, KNOWLEDGE_BASE_PATH) for p in find_ingest_files(KNOWLEDGE_BASE_PATH)]
 
 
+def resolve_knowledge_base_document(relative_path: str) -> Path:
+    if not relative_path or "\\" in relative_path or ".." in Path(relative_path).parts:
+        raise HTTPException(status_code=400, detail="Path dokumen tidak valid.")
+
+    root = Path(KNOWLEDGE_BASE_PATH).resolve()
+    candidate = root / relative_path
+    if candidate.is_symlink():
+        raise HTTPException(status_code=400, detail="Symlink tidak dapat dikelola dari Knowledge Base.")
+
+    path = candidate.resolve()
+    if not path.is_relative_to(root):
+        raise HTTPException(status_code=400, detail="Path dokumen berada di luar Knowledge Base.")
+    if path.suffix.lower() not in UPLOAD_EXTENSIONS:
+        raise HTTPException(status_code=400, detail="Format dokumen tidak didukung.")
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="Dokumen tidak ditemukan.")
+    return path
+
+
+def ensure_unique_document_source(path: Path) -> None:
+    matching_paths = [
+        item for item in list_knowledge_base_documents()
+        if Path(item).name.casefold() == path.name.casefold()
+    ]
+    if len(matching_paths) > 1:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Nama berkas '{path.name}' dipakai oleh beberapa dokumen; operasi dibatalkan agar indeks tetap konsisten.",
+        )
+
+
+def atomic_write(path: Path, data: bytes) -> None:
+    temporary_path = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        temporary_path.write_bytes(data)
+        os.replace(temporary_path, path)
+    finally:
+        temporary_path.unlink(missing_ok=True)
+
+
+def replace_knowledge_base_document(path: Path, data: bytes) -> int:
+    previous_data = path.read_bytes()
+    atomic_write(path, data)
+    try:
+        chunk_count = ingest_document(str(path), vector_store, OPENSEARCH_INDEX, OLLAMA_BASE_URL)
+    except Exception as exc:
+        atomic_write(path, previous_data)
+        try:
+            restored_chunks = ingest_document(str(path), vector_store, OPENSEARCH_INDEX, OLLAMA_BASE_URL)
+        except Exception as rollback_error:
+            logger.exception("Failed to restore the previous Knowledge Base index for %s", path)
+            raise HTTPException(
+                status_code=503,
+                detail="Pembaruan gagal. Berkas lama sudah dipulihkan, tetapi indeks perlu diproses ulang.",
+            ) from rollback_error
+        if restored_chunks == 0:
+            logger.error("Previous Knowledge Base document %s restored with no indexed chunks", path)
+            raise HTTPException(
+                status_code=503,
+                detail="Berkas lama dipulihkan, tetapi indeksnya kosong dan perlu diproses ulang.",
+            ) from exc
+        if not isinstance(exc, (httpx.HTTPError, RuntimeError)):
+            logger.exception("Unexpected error while updating Knowledge Base document %s", path)
+        raise HTTPException(status_code=503, detail="Pembaruan gagal; berkas dan indeks lama dipulihkan.") from exc
+
+    if chunk_count == 0:
+        atomic_write(path, previous_data)
+        raise HTTPException(status_code=422, detail="Dokumen tidak memiliki teks yang dapat diindeks.")
+    return chunk_count
+
+
 def retrieve_rag_context(query: str, top_k: int = RAG_TOP_K) -> tuple[str, list[dict]]:
     """Melakukan pencarian semantik ke OpenSearch dan menyusun konteks dokumen RAG."""
     with start_observation("rag-retrieval", **captured_input({"query": query, "top_k": top_k})) as observation:
@@ -191,6 +263,15 @@ def stream_error_message(e: Exception) -> str:
 
 class GenerateRequest(BaseModel):
     prompt: str
+
+
+class KnowledgeBaseDocumentCreate(BaseModel):
+    filename: str
+    content: str
+
+
+class KnowledgeBaseDocumentUpdate(BaseModel):
+    content: str
 
 
 class Message(BaseModel):
@@ -423,6 +504,10 @@ def upload_document(request: Request, file: UploadFile = File(...)):
 
     UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
     dest_path = UPLOAD_DIR / safe_name
+    if any(Path(path).name.casefold() == safe_name.casefold() for path in list_knowledge_base_documents()):
+        return render_upload_page(
+            request, f"Dokumen '{safe_name}' sudah ada. Gunakan aksi perbarui pada daftar dokumen.", True, 409
+        )
     dest_path.write_bytes(data)
 
     try:
@@ -442,6 +527,145 @@ def upload_document(request: Request, file: UploadFile = File(...)):
 
     message = f"Dokumen '{safe_name}' berhasil diunggah dan di-index ({count} chunk)."
     return render_upload_page(request, message)
+
+
+@app.get("/documents/content")
+def read_knowledge_base_document(path: str):
+    document_path = resolve_knowledge_base_document(path)
+    if document_path.suffix.lower() not in (".md", ".txt"):
+        raise HTTPException(status_code=415, detail="Pratinjau hanya tersedia untuk berkas .md dan .txt.")
+    try:
+        content = document_path.read_text(encoding="utf-8")
+    except UnicodeDecodeError as exc:
+        raise HTTPException(status_code=415, detail="Berkas teks harus menggunakan UTF-8.") from exc
+    return {"path": path, "filename": document_path.name, "content": content}
+
+
+@app.post("/documents/content", status_code=201)
+def create_knowledge_base_document(document: KnowledgeBaseDocumentCreate):
+    filename = document.filename.strip()
+    if not filename or "/" in filename or "\\" in filename:
+        raise HTTPException(status_code=400, detail="Gunakan nama berkas tanpa folder.")
+    safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", filename)
+    if safe_name.startswith(".") or Path(safe_name).suffix.lower() not in (".md", ".txt"):
+        raise HTTPException(status_code=400, detail="Materi baru harus menggunakan ekstensi .md atau .txt.")
+    if not document.content.strip():
+        raise HTTPException(status_code=422, detail="Isi materi tidak boleh kosong.")
+    try:
+        content_bytes = document.content.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise HTTPException(status_code=400, detail="Isi materi harus berupa teks UTF-8 yang valid.") from exc
+    if len(content_bytes) > MAX_UPLOAD_MB * 1024 * 1024:
+        raise HTTPException(status_code=413, detail=f"Ukuran materi melebihi {MAX_UPLOAD_MB} MB.")
+    if any(Path(path).name.casefold() == safe_name.casefold() for path in list_knowledge_base_documents()):
+        raise HTTPException(status_code=409, detail=f"Dokumen '{safe_name}' sudah ada.")
+
+    UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    document_path = UPLOAD_DIR / safe_name
+    atomic_write(document_path, content_bytes)
+    try:
+        chunk_count = ingest_document(str(document_path), vector_store, OPENSEARCH_INDEX, OLLAMA_BASE_URL)
+    except Exception as exc:
+        try:
+            vector_store.delete_by_source(OPENSEARCH_INDEX, safe_name)
+        except Exception as cleanup_error:
+            logger.exception("Could not clean partial index data for %s", safe_name)
+            raise HTTPException(
+                status_code=503,
+                detail="Materi tersimpan, tetapi proses indeks gagal dan data indeks parsial belum dapat dibersihkan.",
+            ) from cleanup_error
+        document_path.unlink(missing_ok=True)
+        if isinstance(exc, (httpx.HTTPError, RuntimeError)):
+            raise HTTPException(status_code=503, detail="Materi gagal diindeks; berkas baru dibatalkan.") from exc
+        logger.exception("Unexpected error while creating Knowledge Base document %s", safe_name)
+        raise HTTPException(status_code=500, detail="Terjadi kesalahan saat membuat materi; berkas baru dibatalkan.") from exc
+
+    if chunk_count == 0:
+        document_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=422, detail="Materi tidak memiliki teks yang dapat diindeks.")
+    return {"path": f"uploads/{safe_name}", "chunks": chunk_count}
+
+
+@app.put("/documents/content")
+def update_knowledge_base_document(path: str, document: KnowledgeBaseDocumentUpdate):
+    document_path = resolve_knowledge_base_document(path)
+    ensure_unique_document_source(document_path)
+    if document_path.suffix.lower() not in (".md", ".txt"):
+        raise HTTPException(status_code=415, detail="Berkas PDF diperbarui dengan mengunggah PDF pengganti.")
+    if not document.content.strip():
+        raise HTTPException(status_code=422, detail="Isi materi tidak boleh kosong.")
+    try:
+        content_bytes = document.content.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise HTTPException(status_code=400, detail="Isi materi harus berupa teks UTF-8 yang valid.") from exc
+    if len(content_bytes) > MAX_UPLOAD_MB * 1024 * 1024:
+        raise HTTPException(status_code=413, detail=f"Ukuran materi melebihi {MAX_UPLOAD_MB} MB.")
+
+    chunk_count = replace_knowledge_base_document(document_path, content_bytes)
+    return {"path": path, "chunks": chunk_count}
+
+
+@app.put("/documents/file")
+def replace_knowledge_base_file(path: str, file: UploadFile = File(...)):
+    document_path = resolve_knowledge_base_document(path)
+    ensure_unique_document_source(document_path)
+    filename = os.path.basename(file.filename or "")
+    if Path(filename).suffix.lower() != document_path.suffix.lower():
+        raise HTTPException(status_code=400, detail="Format berkas pengganti harus sama dengan dokumen saat ini.")
+
+    data = file.file.read()
+    if not data:
+        raise HTTPException(status_code=400, detail="Berkas pengganti kosong.")
+    if len(data) > MAX_UPLOAD_MB * 1024 * 1024:
+        raise HTTPException(status_code=413, detail=f"Ukuran berkas melebihi {MAX_UPLOAD_MB} MB.")
+    if document_path.suffix.lower() == ".pdf" and not data.startswith(b"%PDF"):
+        raise HTTPException(status_code=400, detail="Berkas bukan PDF yang valid.")
+    if document_path.suffix.lower() in (".md", ".txt"):
+        try:
+            data.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise HTTPException(status_code=400, detail="Berkas teks harus menggunakan UTF-8.") from exc
+
+    chunk_count = replace_knowledge_base_document(document_path, data)
+    return {"path": path, "chunks": chunk_count}
+
+
+@app.delete("/documents/content")
+def delete_knowledge_base_document(path: str):
+    document_path = resolve_knowledge_base_document(path)
+    ensure_unique_document_source(document_path)
+    temporary_path = document_path.with_name(f".{document_path.name}.{uuid.uuid4().hex}.deleting")
+    os.replace(document_path, temporary_path)
+    try:
+        deleted_chunks = vector_store.delete_by_source(OPENSEARCH_INDEX, document_path.name)
+    except (httpx.HTTPError, RuntimeError) as exc:
+        try:
+            os.replace(temporary_path, document_path)
+        except OSError as restore_error:
+            logger.exception("Could not restore Knowledge Base document %s after delete failure", document_path)
+            raise HTTPException(
+                status_code=503,
+                detail="Penghapusan indeks gagal dan berkas tidak dapat dipulihkan otomatis.",
+            ) from restore_error
+        raise HTTPException(status_code=503, detail="Penghapusan gagal; berkas dipulihkan.") from exc
+
+    try:
+        temporary_path.unlink()
+    except OSError as exc:
+        logger.exception("Could not remove deleted Knowledge Base document %s", temporary_path)
+        try:
+            os.replace(temporary_path, document_path)
+        except OSError as restore_error:
+            logger.exception("Could not restore deleted Knowledge Base document %s", document_path)
+            raise HTTPException(
+                status_code=503,
+                detail="Chunk indeks sudah dihapus, tetapi berkas tidak dapat dipulihkan otomatis.",
+            ) from restore_error
+        raise HTTPException(
+            status_code=503,
+            detail="Chunk indeks sudah dihapus; berkas dipulihkan dan perlu diindeks ulang.",
+        ) from exc
+    return {"path": path, "deleted_chunks": deleted_chunks}
 
 
 @app.get("/documents")
