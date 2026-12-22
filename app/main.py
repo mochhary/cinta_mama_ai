@@ -15,7 +15,8 @@ import httpx
 from langfuse import Langfuse
 from pydantic import BaseModel
 
-from app.system_prompt import build_system_prompt
+from app.guardrail import GuardDecision, check_query
+from app.system_prompt import REFUSAL_MESSAGE, build_system_prompt
 
 # Temperature rendah agar jawaban konsisten dan patuh aturan (materi Prompt Engineering: 0.3)
 LLM_OPTIONS = {"temperature": float(os.getenv("LLM_TEMPERATURE", "0.3"))}
@@ -160,6 +161,27 @@ def score_retrieval(trace, hits: list[dict]) -> None:
             value=float(score),
             comment="Skor kemiripan hasil OpenSearch teratas; bukan penilaian kualitas jawaban.",
         )
+
+
+def record_guardrail_block(trace, query: str, decision: GuardDecision) -> dict:
+    """Catat di Langfuse bahwa pertanyaan dihadang guardrail sebelum retrieval; kembalikan metadata trace."""
+    info = {"blocked": True, "reason": decision.reason, "matched": decision.matched}
+    span = start_span(trace, "guardrail", {"query": query})
+    end_observation(
+        span,
+        output=info,
+        metadata={"retrieval_skipped": True, "llm_skipped": True},
+        level="WARNING",
+        status_message=f"Diblokir sebelum retrieval: {decision.reason}",
+    )
+    return {
+        "guardrail_blocked": True,
+        "guardrail_reason": decision.reason,
+        "guardrail_matched": decision.matched,
+        "retrieved_chunks": 0,
+        "prompt_name": LANGFUSE_PROMPT_NAME,
+        "prompt_version": LANGFUSE_PROMPT_VERSION,
+    }
 
 
 OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://ollama:11434")
@@ -368,6 +390,19 @@ async def call_ollama_generate(prompt: str):
     generation_metadata = {}
 
     try:
+        decision = check_query(prompt)
+        if not decision.allowed:
+            trace_metadata = record_guardrail_block(trace, prompt, decision)
+            trace_output = {"response": REFUSAL_MESSAGE}
+            return {
+                "status": "success",
+                "brand": "CintaMamaAI",
+                "model": DEFAULT_MODEL,
+                "response": REFUSAL_MESSAGE,
+                "done": True,
+                "guardrail_blocked": True,
+            }
+
         context_str, hits = retrieve_rag_context(prompt, top_k=RAG_TOP_K, trace=trace)
         topics = trace_topics(hits, prompt)
         score_retrieval(trace, hits)
@@ -458,7 +493,7 @@ async def call_ollama_generate(prompt: str):
             trace_attributes = {"metadata": trace_metadata}
             trace_attributes["tags"] = ["cintamama-ai", "rag", "endpoint:generate"] + [
                 f"topic:{topic}" for topic in trace_metadata.get("topics", initial_topics)
-            ]
+            ] + (["guardrail:blocked"] if trace_metadata.get("guardrail_blocked") else [])
             if LANGFUSE_CAPTURE_CONTENT and trace_output is not None:
                 trace_attributes["output"] = trace_output
             elif trace_error:
@@ -796,6 +831,23 @@ async def stream_ollama_response(prompt: str, recent_messages: Optional[list[Mes
     client = httpx.AsyncClient(timeout=180.0)
 
     try:
+        earlier_user_messages = (
+            [m.content for m in recent_messages[:-1] if m.role == "user"] if recent_messages else None
+        )
+        decision = check_query(prompt, earlier_user_messages)
+        if not decision.allowed:
+            trace_metadata = record_guardrail_block(trace, prompt, decision)
+            if LANGFUSE_CAPTURE_CONTENT:
+                output_parts.append(REFUSAL_MESSAGE)
+            stream_complete = True
+            refusal_chunk = {"model": DEFAULT_MODEL, "done": True, "done_reason": "guardrail"}
+            if chat_mode:
+                refusal_chunk["message"] = {"role": "assistant", "content": REFUSAL_MESSAGE}
+            else:
+                refusal_chunk["response"] = REFUSAL_MESSAGE
+            yield json.dumps(refusal_chunk) + "\n"
+            return
+
         context_str, hits = retrieve_rag_context(prompt, top_k=RAG_TOP_K, trace=trace)
         topics = trace_topics(hits, prompt)
         score_retrieval(trace, hits)
@@ -929,7 +981,8 @@ async def stream_ollama_response(prompt: str, recent_messages: Optional[list[Mes
             trace_attributes = {
                 "metadata": trace_metadata,
                 "tags": ["cintamama-ai", "rag", endpoint_tag]
-                + [f"topic:{topic}" for topic in topics],
+                + [f"topic:{topic}" for topic in topics]
+                + (["guardrail:blocked"] if trace_metadata.get("guardrail_blocked") else []),
             }
             if LANGFUSE_CAPTURE_CONTENT:
                 trace_attributes["output"] = (
