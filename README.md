@@ -4,7 +4,7 @@ Sistem tanya-jawab pemrograman berbasis Retrieval-Augmented Generation (RAG) yan
 
 ## Fitur Utama
 
-- **Chatbot RAG** di `http://localhost:8000`: menjawab pertanyaan berdasarkan SOP setup environment 15 bahasa pemrograman dan dokumentasi resminya.
+- **Chatbot RAG** di `http://localhost:8000`: mengutamakan SOP setup environment 15 bahasa pemrograman dan dokumentasi resmi; jika tidak ada dokumen relevan, tetap menjawab pertanyaan pemrograman menggunakan pengetahuan teknis umum.
 - **Chunking**: setiap dokumen dipecah per 500 karakter dengan overlap 50 karakter, lalu tiap chunk di-embed dan disimpan sebagai satu entri di OpenSearch.
 - **Halaman Knowledge Base** di `http://localhost:8000/upload`: upload dokumen baru (`.md`, `.txt`, `.pdf`) lewat browser. Berkas langsung dipecah menjadi chunk, di-embed, disimpan, dan bisa langsung ditanyakan di chat tanpa restart.
 
@@ -103,7 +103,10 @@ Buka `http://localhost:8000` dan ketik pertanyaan. Pertanyaan pertama paling lam
 3. Tunggu pesan *"... berhasil diunggah dan di-index (N chunk)"*. Berkas besar butuh beberapa menit (sekitar 2 chunk per detik).
 4. Berkas tersimpan di `knowledge-base/uploads/` dan langsung bisa ditanyakan di chat.
 
-Upload ulang berkas dengan nama yang sama akan menimpa chunk lamanya, bukan menduplikasi.
+Nama berkas yang sudah ada tidak dapat diunggah sebagai materi baru. Untuk mengubahnya, gunakan **Lihat / Ubah** pada berkas teks atau **Ganti berkas** pada dokumen yang sesuai; chunk indeks lama akan diperbarui.
+
+### CRUD Knowledge Base
+Di halaman **Knowledge Base**, materi teks `.md`/`.txt` dapat ditambahkan langsung, dibaca dan diedit, atau dihapus. Berkas `.md`, `.txt`, dan `.pdf` juga dapat diperbarui dengan berkas pengganti berformat sama. Penghapusan menghapus berkas serta chunk-nya dari OpenSearch.
 
 ### Memeriksa data di OpenSearch
 Buka `http://localhost:5601/app/dev_tools#/console`, lalu jalankan:
@@ -130,6 +133,11 @@ GET cinta-mama-chunks/_search
 | GET | `/upload` | Halaman Knowledge Base |
 | POST | `/upload` | Upload satu berkas (`multipart/form-data`, field `file`), lalu ingest berkas itu saja |
 | GET | `/documents` | Daftar dokumen di indeks chunk beserta jumlah chunk (JSON) |
+| GET | `/documents/content?path=...` | Membaca materi `.md`/`.txt` |
+| POST | `/documents/content` | Membuat materi teks baru (JSON: `filename`, `content`) |
+| PUT | `/documents/content?path=...` | Memperbarui materi teks (JSON: `content`) |
+| PUT | `/documents/file?path=...` | Mengganti berkas (multipart, field `file`) |
+| DELETE | `/documents/content?path=...` | Menghapus berkas dan chunk dari indeks |
 | POST | `/chat/stream` | Chat multi-turn dengan RAG, streaming |
 | POST | `/generate`, `/generate/stream` | Generate satu prompt dengan RAG |
 | GET | `/health` | Status layanan dan model aktif |
@@ -148,6 +156,41 @@ Semua nilai diatur lewat environment variable service `api` di `docker-compose.y
 | `CHUNK_OVERLAP` | `50` | Overlap antar chunk (karakter) |
 | `MAX_UPLOAD_MB` | `20` | Batas ukuran berkas upload |
 | `INGEST_EXCLUDE` | `javascript_mdn_docs.pdf` | Berkas yang dilewati saat `make index` (dipisah koma). PDF MDN 1.888 halaman dilewati karena proses embedding-nya sangat lama. |
+| `LANGFUSE_ENABLED` | `false` | Aktifkan tracing setelah API key project self-hosted tersedia |
+| `LANGFUSE_CAPTURE_CONTENT` | `true` | Simpan prompt, riwayat chat, dan jawaban di trace; ubah ke `false` untuk metadata saja |
+| `LANGFUSE_HOST` | `http://langfuse:3000` | Alamat service Langfuse v2 di jaringan Docker |
+| `LANGFUSE_PROMPT_NAME` | `cintamama-system-prompt` | Nama prompt yang ditautkan pada trace |
+| `LANGFUSE_PROMPT_VERSION` | `1` | Versi prompt yang ditautkan pada trace |
+| `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY` | — | Kredensial project Langfuse dari `.env` |
+
+### Langfuse tracing
+
+Tracing sekarang mengikuti materi Module 21: **Langfuse v2 self-hosted**, bukan Langfuse Cloud. Compose menjalankan `langfuse` dan Postgres khusus `langfuse-db`; secret database, NextAuth, dan SALT disimpan di `.env` yang diabaikan Git. Untuk setup baru, salin template lalu isi tiga secret kosong dengan nilai acak:
+
+```powershell
+Copy-Item .env.example .env
+python -c "import secrets; print(secrets.token_hex(32))"
+```
+
+Jalankan perintah Python tiga kali dan gunakan setiap hasil untuk satu secret. Tracing disetel nonaktif sampai API key project lokal dipasang, supaya key Cloud lama tidak dikirim ke service lokal.
+
+Jalankan service Langfuse dan buka UI-nya:
+
+```bash
+docker compose up -d langfuse-db langfuse
+```
+
+Di `http://localhost:3000`, buat akun lokal, organization, dan project. Ambil public/secret key dari **Project Settings → API Keys**, lalu ganti `LANGFUSE_PUBLIC_KEY` dan `LANGFUSE_SECRET_KEY` di `.env`; setelah itu ubah `LANGFUSE_ENABLED=true`. Jangan commit `.env`.
+
+Bangun ulang API agar menggunakan SDK v2 dan mengirim trace ke service lokal:
+
+```bash
+docker compose up -d --build api langfuse-db langfuse
+```
+
+Setiap request `/generate`, `/generate/stream`, dan `/chat/stream` menghasilkan satu trace dengan span `retrieval` serta generation Ollama. Trace menyimpan input/output, model, prompt, topik, tag, token usage, TTFT, dan score kemiripan retrieval. Stream ditutup dengan `flush()` dari dalam generator setelah token terakhir. Score retrieval bukan penilaian kualitas jawaban.
+
+Ollama berjalan lokal, jadi biaya provider dicatat sebagai `$0` di metadata; biaya listrik/perangkat tidak dihitung. Isi chat dikirim ke Langfuse self-hosted. Untuk menyimpan metadata saja, tetapkan `LANGFUSE_CAPTURE_CONTENT=false`.
 
 ---
 

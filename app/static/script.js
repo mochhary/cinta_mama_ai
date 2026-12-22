@@ -769,6 +769,153 @@ function initUploadPage() {
         btnUpload.classList.add('is-loading');
         btnUploadLabel.textContent = 'Memproses...';
     });
+
+    async function requestKnowledgeBase(url, options) {
+        const response = await fetch(url, options);
+        let result = {};
+        try {
+            result = await response.json();
+        } catch (_error) {
+            // Use the HTTP status when the server does not return JSON.
+        }
+        if (!response.ok) {
+            throw new Error(result.detail || `Permintaan gagal (HTTP ${response.status}).`);
+        }
+        return result;
+    }
+
+    function reloadAfterKnowledgeBaseChange(message) {
+        showToast(message);
+        window.setTimeout(() => window.location.reload(), 1500);
+    }
+
+    const createForm = document.getElementById('createMaterialForm');
+    const createButton = document.getElementById('btnCreateMaterial');
+    if (createForm && createButton) {
+        createForm.addEventListener('submit', async (event) => {
+            event.preventDefault();
+            const formData = new FormData(createForm);
+            createButton.disabled = true;
+            createButton.textContent = 'Menyimpan dan mengindeks...';
+            try {
+                await requestKnowledgeBase('/documents/content', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        filename: formData.get('filename'),
+                        content: formData.get('content'),
+                    }),
+                });
+                reloadAfterKnowledgeBaseChange('Materi berhasil ditambahkan dan diindeks.');
+            } catch (error) {
+                showToast(error.message);
+                createButton.disabled = false;
+                createButton.textContent = 'Tambah Materi';
+            }
+        });
+    }
+
+    const editorDialog = document.getElementById('kbEditorDialog');
+    const editorForm = document.getElementById('kbEditorForm');
+    const editorContent = document.getElementById('kbEditorContent');
+    const editorFilename = document.getElementById('kbEditorFilename');
+    const saveButton = document.getElementById('btnSaveMaterial');
+    let activeDocumentPath = '';
+
+    document.querySelectorAll('[data-kb-edit]').forEach((button) => {
+        button.addEventListener('click', async () => {
+            const path = button.dataset.path;
+            button.disabled = true;
+            try {
+                const payload = await requestKnowledgeBase(
+                    `/documents/content?path=${encodeURIComponent(path)}`
+                );
+                activeDocumentPath = payload.path;
+                editorFilename.textContent = payload.path;
+                editorContent.value = payload.content;
+                editorDialog.showModal();
+            } catch (error) {
+                showToast(error.message);
+            } finally {
+                button.disabled = false;
+            }
+        });
+    });
+
+    const closeEditorButton = document.getElementById('btnCloseEditor');
+    if (closeEditorButton && editorDialog) {
+        closeEditorButton.addEventListener('click', () => editorDialog.close());
+    }
+
+    if (editorForm && editorDialog && saveButton) {
+        editorForm.addEventListener('submit', async (event) => {
+            event.preventDefault();
+            saveButton.disabled = true;
+            saveButton.textContent = 'Menyimpan dan mengindeks...';
+            try {
+                await requestKnowledgeBase(
+                    `/documents/content?path=${encodeURIComponent(activeDocumentPath)}`,
+                    {
+                        method: 'PUT',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ content: editorContent.value }),
+                    }
+                );
+                editorDialog.close();
+                reloadAfterKnowledgeBaseChange('Materi berhasil diperbarui dan diindeks.');
+            } catch (error) {
+                showToast(error.message);
+            } finally {
+                saveButton.disabled = false;
+                saveButton.textContent = 'Simpan Perubahan';
+            }
+        });
+    }
+
+    document.querySelectorAll('[data-kb-delete]').forEach((button) => {
+        button.addEventListener('click', async () => {
+            const path = button.dataset.path;
+            if (!window.confirm(`Hapus "${path}" dari Knowledge Base dan indeks RAG?`)) return;
+            button.disabled = true;
+            try {
+                await requestKnowledgeBase(
+                    `/documents/content?path=${encodeURIComponent(path)}`,
+                    { method: 'DELETE' }
+                );
+                reloadAfterKnowledgeBaseChange('Dokumen dan chunk indeks berhasil dihapus.');
+            } catch (error) {
+                showToast(error.message);
+                button.disabled = false;
+            }
+        });
+    });
+
+    document.querySelectorAll('[data-kb-replace]').forEach((input) => {
+        input.addEventListener('change', async () => {
+            const file = input.files && input.files[0];
+            if (!file) return;
+            const path = input.dataset.path;
+            if (!window.confirm(`Ganti "${path}" dengan berkas yang dipilih?`)) {
+                input.value = '';
+                return;
+            }
+
+            input.disabled = true;
+            const formData = new FormData();
+            formData.append('file', file);
+            try {
+                await requestKnowledgeBase(
+                    `/documents/file?path=${encodeURIComponent(path)}`,
+                    { method: 'PUT', body: formData }
+                );
+                reloadAfterKnowledgeBaseChange('Berkas berhasil diganti dan diindeks.');
+            } catch (error) {
+                showToast(error.message);
+                input.value = '';
+                input.disabled = false;
+            }
+        });
+    });
 }
 
 /* Jalankan hanya script milik halaman yang sedang dibuka */

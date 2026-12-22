@@ -79,7 +79,7 @@
 
                 <div>
                     <h1 class="page-title">Knowledge Base</h1>
-                    <p class="page-subtitle">Upload dokumen SOP atau dokumentasi baru. Berkas langsung dipecah menjadi chunk, di-embed, dan disimpan ke OpenSearch sehingga bisa langsung ditanyakan di chat.</p>
+                    <p class="page-subtitle">Tambah, baca, perbarui, atau hapus materi. Perubahan langsung disinkronkan ke indeks agar dapat digunakan di chat.</p>
                 </div>
 
                 {% if message %}
@@ -117,6 +117,21 @@
                     </form>
                 </section>
 
+                <section class="kb-card">
+                    <h2 class="kb-card-title">Tambah Materi Teks</h2>
+                    <form id="createMaterialForm" class="kb-material-form">
+                        <label class="kb-field-label" for="newMaterialFilename">Nama berkas</label>
+                        <input class="kb-text-input" id="newMaterialFilename" name="filename" type="text" placeholder="contoh: panduan-python.md" pattern="[^/\\]+" required>
+                        <span class="kb-form-hint">Gunakan ekstensi .md atau .txt. Materi langsung di-index setelah disimpan.</span>
+                        <label class="kb-field-label" for="newMaterialContent">Isi materi</label>
+                        <textarea class="kb-textarea" id="newMaterialContent" name="content" rows="7" placeholder="Tulis penjelasan atau materi yang ingin ditambahkan..." required></textarea>
+                        <div class="kb-form-footer">
+                            <span class="kb-form-hint">Materi kosong tidak dapat diindeks.</span>
+                            <button class="btn-primary" id="btnCreateMaterial" type="submit">Tambah Materi</button>
+                        </div>
+                    </form>
+                </section>
+
                 <!-- Daftar dokumen -->
                 <section class="kb-card">
                     <h2 class="kb-card-title">
@@ -131,7 +146,17 @@
                                 {% for doc in group.files %}
                                 <li class="kb-doc-item" title="{{ doc.path }}">
                                     <span class="kb-file-badge {{ doc.ext }}">{{ doc.ext|upper }}</span>
-                                    <span>{{ doc.name }}</span>
+                                    <span class="kb-doc-name">{{ doc.name }}</span>
+                                    <div class="kb-doc-actions">
+                                        {% if doc.ext in ['md', 'txt'] %}
+                                        <button class="kb-action-btn" type="button" data-kb-edit data-path="{{ doc.path }}">Lihat / Ubah</button>
+                                        {% endif %}
+                                        <label class="kb-action-btn kb-replace-label">
+                                            Ganti berkas
+                                            <input class="kb-replace-input" type="file" accept=".{{ doc.ext }}" data-kb-replace data-path="{{ doc.path }}">
+                                        </label>
+                                        <button class="kb-action-btn kb-action-delete" type="button" data-kb-delete data-path="{{ doc.path }}">Hapus</button>
+                                    </div>
                                 </li>
                                 {% endfor %}
                             </ul>
@@ -145,6 +170,24 @@
             </div>
         </main>
     </div>
+
+    <dialog class="kb-editor-dialog" id="kbEditorDialog" aria-labelledby="kbEditorTitle">
+        <form class="kb-editor-form" id="kbEditorForm">
+            <div class="kb-editor-header">
+                <div>
+                    <h2 class="kb-card-title" id="kbEditorTitle">Materi</h2>
+                    <span class="kb-form-hint" id="kbEditorFilename"></span>
+                </div>
+                <button class="kb-action-btn" id="btnCloseEditor" type="button">Tutup</button>
+            </div>
+            <label class="kb-field-label" for="kbEditorContent">Isi materi</label>
+            <textarea class="kb-textarea kb-editor-content" id="kbEditorContent" rows="16" required></textarea>
+            <div class="kb-form-footer">
+                <span class="kb-form-hint">Menyimpan akan memperbarui indeks RAG.</span>
+                <button class="btn-primary" id="btnSaveMaterial" type="submit">Simpan Perubahan</button>
+            </div>
+        </form>
+    </dialog>
 
     <!-- Toast Notification -->
     <div class="cm-toast" id="cmToast"></div>
