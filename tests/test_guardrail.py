@@ -1,6 +1,6 @@
 import json
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from fastapi.testclient import TestClient
 
@@ -78,6 +78,76 @@ class BlockedQuerySkipsRetrievalTests(unittest.TestCase):
         with patch.object(main, "retrieve_rag_context", Mock(side_effect=RuntimeError("stop-here"))) as retrieve:
             self.client.post("/generate/stream", json={"prompt": "cara set up rust"})
         retrieve.assert_called_once()
+
+
+class AnswerModeTests(unittest.TestCase):
+    def setUp(self):
+        self.client = TestClient(main.app)
+
+    def test_llm_mode_skips_guardrail_and_retrieval(self):
+        # Pertanyaan non-pemrograman biasanya diblokir di mode rag; di mode llm harus diteruskan ke model.
+        with patch.object(main, "retrieve_rag_context", Mock()) as retrieve, \
+                patch.object(main, "get_available_model", AsyncMock(side_effect=RuntimeError("stop-here"))):
+            response = self.client.post(
+                "/generate/stream", json={"prompt": "cara membuat nasi goreng", "mode": "llm"}
+            )
+        retrieve.assert_not_called()
+        self.assertIn("stop-here", response.text)
+        self.assertNotIn(REFUSAL_MESSAGE, response.text)
+
+    def test_llm_mode_uses_general_system_prompt(self):
+        captured = {}
+
+        class FakeResponse:
+            status_code = 200
+
+            async def aiter_lines(self):
+                yield json.dumps({"message": {"content": "hai"}, "done": True})
+
+        class FakeStream:
+            def __init__(self, payload):
+                captured["payload"] = payload
+
+            async def __aenter__(self):
+                return FakeResponse()
+
+            async def __aexit__(self, *exc):
+                return False
+
+        class FakeClient:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc):
+                return False
+
+            def stream(self, method, url, json=None):
+                return FakeStream(json)
+
+            async def aclose(self):
+                pass
+
+        with patch.object(main, "retrieve_rag_context", Mock()) as retrieve, \
+                patch.object(main, "get_available_model", AsyncMock(return_value="m")), \
+                patch.object(main.httpx, "AsyncClient", FakeClient):
+            self.client.post(
+                "/chat/stream",
+                json={"messages": [{"role": "user", "content": "halo"}], "mode": "llm"},
+            )
+        retrieve.assert_not_called()
+        self.assertEqual(captured["payload"]["messages"][0]["content"], main.LLM_SYSTEM_PROMPT)
+
+    def test_default_mode_is_rag(self):
+        with patch.object(main, "retrieve_rag_context", Mock()) as retrieve:
+            self.client.post("/generate/stream", json={"prompt": "cara membuat nasi goreng"})
+        retrieve.assert_not_called()  # diblokir guardrail sebelum retrieval
+
+    def test_invalid_mode_is_rejected(self):
+        response = self.client.post("/generate/stream", json={"prompt": "halo", "mode": "foo"})
+        self.assertEqual(response.status_code, 422)
 
 
 if __name__ == "__main__":

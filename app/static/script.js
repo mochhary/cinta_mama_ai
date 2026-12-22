@@ -107,6 +107,19 @@ function initChatPage() {
     const btnSend = document.getElementById('btnSend');
 
     const activeModelLabel = document.getElementById('activeModelLabel');
+
+    // Mode jawaban: 'rag' (knowledge base) atau 'llm' (chatbot langsung). Disimpan di localStorage.
+    let answerMode = localStorage.getItem('cintamama_mode') === 'llm' ? 'llm' : 'rag';
+    const modeButtons = document.querySelectorAll('#modeToggle .mode-btn');
+    function applyModeUi() {
+        modeButtons.forEach(btn => btn.classList.toggle('active', btn.dataset.mode === answerMode));
+    }
+    modeButtons.forEach(btn => btn.addEventListener('click', () => {
+        answerMode = btn.dataset.mode;
+        localStorage.setItem('cintamama_mode', answerMode);
+        applyModeUi();
+    }));
+    applyModeUi();
     const dropdownModelName = document.getElementById('dropdownModelName');
     const btnModelDropdown = document.getElementById('btnModelDropdown');
     const modelDropdownMenu = document.getElementById('modelDropdownMenu');
@@ -360,12 +373,13 @@ function initChatPage() {
         const payloadObject = {
             model: currentSelectedModel,
             prompt: text,
+            mode: answerMode,
             stream: true
         };
         reqBodyJson.textContent = JSON.stringify(payloadObject, null, 2);
 
         // Update cURL Box in Inspector
-        curlCommand.textContent = `curl -N -X POST http://localhost:8000/generate/stream \\\n  -H "Content-Type: application/json" \\\n  -d '${JSON.stringify({ prompt: text })}'`;
+        curlCommand.textContent = `curl -N -X POST http://localhost:8000/generate/stream \\\n  -H "Content-Type: application/json" \\\n  -d '${JSON.stringify({ prompt: text, mode: answerMode })}'`;
 
         // Reset Stream Telemetry in Inspector
         apiStreamBlock.innerHTML = '';
@@ -407,7 +421,7 @@ function initChatPage() {
             const response = await fetch('/generate/stream', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ prompt: text }),
+                body: JSON.stringify({ prompt: text, mode: answerMode }),
                 signal: currentAbortController.signal
             });
 

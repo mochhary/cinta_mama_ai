@@ -1782,3 +1782,33 @@ body {
         min-height: 240px;
     }
 }
+
+/* Pilihan mode jawaban: RAG atau Chatbot LLM */
+.mode-toggle {
+    display: inline-flex;
+    padding: 2px;
+    gap: 2px;
+    border: 1px solid var(--border-subtle);
+    border-radius: 14px;
+}
+
+.mode-btn {
+    padding: 3px 12px;
+    background: none;
+    border: none;
+    border-radius: 12px;
+    font-size: 0.75rem;
+    font-weight: 600;
+    color: var(--text-secondary);
+    cursor: pointer;
+    transition: all 0.15s ease;
+}
+
+.mode-btn:hover {
+    color: var(--text-primary);
+}
+
+.mode-btn.active {
+    background-color: var(--wa-green);
+    color: #fff;
+}
